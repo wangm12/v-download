@@ -5,6 +5,7 @@ import { Loader2, CheckCircle2, Info, X } from 'lucide-react'
 import { TitleBar } from '@/components/TitleBar'
 import { BottomBar } from '@/components/BottomBar'
 import { FormatDialog } from '@/components/FormatDialog'
+import { DEFAULT_INCLUDE_NOTE } from '@/components/formatDialogPresentation'
 import { DouyinProfilePickerDialog } from '@/components/DouyinProfilePickerDialog'
 import { CollectionPickerDialog } from '@/components/CollectionPickerDialog'
 import { ClearDialog } from '@/components/ClearDialog'
@@ -152,7 +153,7 @@ function MainApp() {
   const [rightInspectorCollapsed, setRightInspectorCollapsed] = useState(() => readRightInspectorCollapsedFromStorage())
   const { preference: themePreference, setPreference: setThemePreference, resolvedTheme } = useThemePreference()
   const { downloads, removeDownload, removeDownloads, refreshDownloads } = useDownloads()
-  const { settings, loadSettings } = useSettings()
+  const { settings, loaded: settingsLoaded, loadSettings } = useSettings()
   const {
     errorMsg,
     queueNotice,
@@ -189,7 +190,12 @@ function MainApp() {
   const [focusedId, setFocusedId] = useState<string | null>(null)
   const [playlistViewStates, setPlaylistViewStates] = useState<Record<string, PlaylistViewState>>({})
   const [showClearDialog, setShowClearDialog] = useState(false)
+  const [playlistDeleteDialogCount, setPlaylistDeleteDialogCount] = useState(0)
   const [pendingDeleteIds, setPendingDeleteIds] = useState<string[] | null>(null)
+
+  const handlePlaylistDeleteDialogOpenChange = useCallback((open: boolean) => {
+    setPlaylistDeleteDialogCount((count) => Math.max(0, count + (open ? 1 : -1)))
+  }, [])
   const [cookieSyncBanner, setCookieSyncBanner] = useState<CookieSyncBanner>(null)
   const [sessionInterrupted, setSessionInterrupted] = useState<{ count: number; ids: string[] } | null>(null)
   const cookieSyncWaitRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -258,10 +264,11 @@ function MainApp() {
     } catch {
       /* ignore */
     }
+    clearPending()
     setMainView('preferences')
     clearQueueSelection()
     setPrefSection('advanced')
-  }, [clearQueueSelection])
+  }, [clearPending, clearQueueSelection])
 
   useEffect(() => {
     if (mainView === 'preferences' && window.location.hash === '#/settings') {
@@ -394,7 +401,7 @@ function MainApp() {
       _url: string,
       format: string,
       quality: string,
-      includeNote = true,
+      includeNote = DEFAULT_INCLUDE_NOTE,
       overrides?: TaskDownloadOverrides
     ) => {
       if (!window.api) return
@@ -602,48 +609,74 @@ function MainApp() {
     setFocusedId((previous) => (previous && visibleSelectionIdSet.has(previous) ? previous : null))
   }, [visibleSelectionIdSet])
 
-  const selectDownload = useCallback(
-    (id: string, modifiers = {}) => {
-      const next = applySelectionClick(
-        visibleSelectionIds,
-        selectedIds,
-        selectionAnchorId,
-        id,
-        modifiers
-      )
-      const wasSingle = selectedIds.size === 1
-      setSelectedIds(next.selected)
-      setSelectionAnchorId(next.anchor)
-      setFocusedId(next.selected.size === 1 && next.selected.has(id) ? id : null)
-      if (next.selected.size === 1 && (!wasSingle || shouldOpenDownloadDetails(focusedId, id))) {
-        setRightInspectorCollapsed(false)
-      }
-    },
-    [visibleSelectionIds, selectedIds, selectionAnchorId, focusedId]
-  )
+  const selectionStateRef = useRef({
+    visibleSelectionIds,
+    selectedIds,
+    selectionAnchorId,
+    focusedId
+  })
+  selectionStateRef.current = {
+    visibleSelectionIds,
+    selectedIds,
+    selectionAnchorId,
+    focusedId
+  }
 
-  const selectPlaylist = useCallback(
-    (playlistId: string, modifiers = {}) => {
-      const selectionId = getPlaylistSelectionId(playlistId)
-      const next = applySelectionClick(
-        visibleSelectionIds,
-        selectedIds,
-        selectionAnchorId,
-        selectionId,
-        modifiers
-      )
-      setSelectedIds(next.selected)
-      setSelectionAnchorId(next.anchor)
-      const onlySelectedId = next.selected.size === 1 ? next.selected.values().next().value ?? null : null
-      const nextFocusedId = onlySelectedId && !getPlaylistIdFromSelectionId(onlySelectedId) ? onlySelectedId : null
-      setFocusedId(nextFocusedId)
-      setRightInspectorCollapsed(!nextFocusedId)
-    },
-    [visibleSelectionIds, selectedIds, selectionAnchorId]
-  )
+  useEffect(() => {
+    const activePlaylistIds = new Set<string>()
+    for (const download of downloads) {
+      if (download.playlist_id) activePlaylistIds.add(download.playlist_id)
+    }
+    setPlaylistViewStates((previous) => {
+      const keys = Object.keys(previous)
+      if (keys.every((id) => activePlaylistIds.has(id))) return previous
+      const next: Record<string, PlaylistViewState> = {}
+      for (const id of keys) {
+        if (activePlaylistIds.has(id)) next[id] = previous[id]
+      }
+      return next
+    })
+  }, [downloads])
+
+  const selectDownload = useCallback((id: string, modifiers = {}) => {
+    const state = selectionStateRef.current
+    const next = applySelectionClick(
+      state.visibleSelectionIds,
+      state.selectedIds,
+      state.selectionAnchorId,
+      id,
+      modifiers
+    )
+    const wasSingle = state.selectedIds.size === 1
+    setSelectedIds(next.selected)
+    setSelectionAnchorId(next.anchor)
+    setFocusedId(next.selected.size === 1 && next.selected.has(id) ? id : null)
+    if (next.selected.size === 1 && (!wasSingle || shouldOpenDownloadDetails(state.focusedId, id))) {
+      setRightInspectorCollapsed(false)
+    }
+  }, [])
+
+  const selectPlaylist = useCallback((playlistId: string, modifiers = {}) => {
+    const state = selectionStateRef.current
+    const selectionId = getPlaylistSelectionId(playlistId)
+    const next = applySelectionClick(
+      state.visibleSelectionIds,
+      state.selectedIds,
+      state.selectionAnchorId,
+      selectionId,
+      modifiers
+    )
+    setSelectedIds(next.selected)
+    setSelectionAnchorId(next.anchor)
+    const onlySelectedId = next.selected.size === 1 ? next.selected.values().next().value ?? null : null
+    const nextFocusedId = onlySelectedId && !getPlaylistIdFromSelectionId(onlySelectedId) ? onlySelectedId : null
+    setFocusedId(nextFocusedId)
+    setRightInspectorCollapsed(!nextFocusedId)
+  }, [])
 
   const selectAllVisible = useCallback(() => {
-    const next = selectAllInOrder(visibleSelectionIds, selectionAnchorId)
+    const state = selectionStateRef.current
+    const next = selectAllInOrder(state.visibleSelectionIds, state.selectionAnchorId)
     setSelectedIds(next.selected)
     setSelectionAnchorId(next.anchor)
     setFocusedId(next.selected.size === 1 && next.anchor && !getPlaylistIdFromSelectionId(next.anchor) ? next.anchor : null)
@@ -652,7 +685,7 @@ function MainApp() {
     } else {
       setRightInspectorCollapsed(true)
     }
-  }, [visibleSelectionIds, selectionAnchorId])
+  }, [])
 
   const selectedDownloadIds = useMemo(() => {
     return expandQueueSelectionToDownloadIds(selectedIds, grouped)
@@ -679,13 +712,19 @@ function MainApp() {
     }
   }, [pendingDeleteIds, clearQueueSelection, removeDownloads, refreshDownloads])
 
+  const onboardingOpen = settingsLoaded && settings.onboardingCompleted === false
+  const anyModalOpen =
+    showFormatDialog ||
+    showDouyinProfilePicker ||
+    showCollectionPicker ||
+    showClearDialog ||
+    playlistDeleteDialogCount > 0 ||
+    pendingDeleteIds !== null ||
+    onboardingOpen
+
   const downloadShortcutScopeEnabled =
     mainView === 'downloads' &&
-    !showFormatDialog &&
-    !showDouyinProfilePicker &&
-    !showCollectionPicker &&
-    !showClearDialog &&
-    pendingDeleteIds === null
+    !anyModalOpen
 
   const focusDownloadSearch = useCallback(() => {
     if (!downloadShortcutScopeEnabled) return
@@ -717,8 +756,8 @@ function MainApp() {
   }, [focusDownloadSearch, refreshDownloadQueue, handlePaste])
 
   useKeyboardShortcuts({
-    onPaste: handlePaste,
-    onOpenPreferences: mainView === 'downloads' ? openPreferences : undefined,
+    onPaste: anyModalOpen ? undefined : handlePaste,
+    onOpenPreferences: mainView === 'downloads' && !anyModalOpen ? openPreferences : undefined,
     onFocusSearch: downloadShortcutScopeEnabled ? focusDownloadSearch : undefined,
     onRefresh: downloadShortcutScopeEnabled ? refreshDownloadQueue : undefined,
     onSelectAll: selectAllVisible,
@@ -931,6 +970,7 @@ function MainApp() {
                 section={prefSection}
                 themePreference={themePreference}
                 onThemePreference={setThemePreference}
+                active={preferencesMode}
               />
             </div>
           )}
@@ -1078,6 +1118,7 @@ function MainApp() {
                       onSelectPlaylist={selectPlaylist}
                       playlistViewStates={playlistViewStates}
                       onPlaylistViewStateChange={handlePlaylistViewStateChange}
+                      onPlaylistDeleteDialogOpenChange={handlePlaylistDeleteDialogOpenChange}
                       scrollToId={focusTaskId}
                       scrollNonce={focusNonce}
                     />
@@ -1167,7 +1208,7 @@ function MainApp() {
           />
         )}
 
-        {settings.onboardingCompleted === false && (
+        {onboardingOpen && (
           <OnboardingWizard settings={settings} onComplete={completeOnboarding} />
         )}
       </div>

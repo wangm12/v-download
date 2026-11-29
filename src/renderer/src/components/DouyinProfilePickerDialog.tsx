@@ -6,7 +6,7 @@ import type { QueueNotice } from '@v-download/shared'
 import type { DouyinProfileListResult, DouyinProfilePostRow, SettingsData } from '@/types'
 import { cn } from '@/lib/cn'
 import { applyProfilePickerClick, mergeProfilePosts, selectedProfileCount } from './douyinProfilePickerState'
-import { clearSelection, isSelectAllShortcut, selectAllInOrder } from '@/utils/selection'
+import { clearSelection, isEditableTarget, isSelectAllShortcut, selectAllInOrder } from '@/utils/selection'
 import { AnimatedList } from './reactbits/AnimatedList'
 import { useTranslation } from 'react-i18next'
 import { DialogShell } from './ui'
@@ -16,6 +16,9 @@ import { ThumbnailImage } from './ThumbnailImage'
 
 const MAX_LOAD_ALL_PAGES = 50
 const MAX_LOAD_ALL_ITEMS = 2000
+const PROFILE_ROW_HEIGHT = 80
+const PROFILE_WINDOW_THRESHOLD = 60
+const PROFILE_WINDOW_OVERSCAN = 8
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms))
@@ -47,7 +50,50 @@ export function DouyinProfilePickerDialog({ profileUrl, settings, onClose, onQue
   const [selectionAnchor, setSelectionAnchor] = useState<string | null>(null)
   const loadAbortRef = useRef<{ key: string; abort: () => void } | null>(null)
   const cancelRequestedRef = useRef(false)
-  const dialogRef = useDialogFocus<HTMLDivElement>(onClose)
+  const mountedRef = useRef(true)
+  const listScrollRef = useRef<HTMLDivElement | null>(null)
+  const scrollFrameRef = useRef<number | null>(null)
+  const [scrollTop, setScrollTop] = useState(0)
+  const [viewportHeight, setViewportHeight] = useState(360)
+  const safeClose = useCallback(() => {
+    if (!queueBusy) onClose()
+  }, [queueBusy, onClose])
+  const dialogRef = useDialogFocus<HTMLDivElement>(safeClose)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      cancelRequestedRef.current = true
+      loadAbortRef.current?.abort()
+      if (scrollFrameRef.current !== null) {
+        cancelAnimationFrame(scrollFrameRef.current)
+        scrollFrameRef.current = null
+      }
+    }
+  }, [])
+
+  useEffect(() => {
+    const node = listScrollRef.current
+    if (!node || items.length <= PROFILE_WINDOW_THRESHOLD) return
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry && entry.contentRect.height > 0) {
+        setViewportHeight(Math.max(1, Math.ceil(entry.contentRect.height)))
+      }
+    })
+    observer.observe(node)
+    if (node.clientHeight > 0) setViewportHeight(Math.max(1, node.clientHeight))
+    return () => observer.disconnect()
+  }, [items.length])
+
+  const handleListScroll = useCallback(() => {
+    const node = listScrollRef.current
+    if (!node || scrollFrameRef.current !== null) return
+    scrollFrameRef.current = requestAnimationFrame(() => {
+      scrollFrameRef.current = null
+      if (mountedRef.current) setScrollTop(node.scrollTop)
+    })
+  }, [])
 
   const profileLabel = useMemo(() => {
     const a = items.find((r) => r.author?.trim())?.author?.trim()
@@ -131,26 +177,25 @@ export function DouyinProfilePickerDialog({ profileUrl, settings, onClose, onQue
         browserRecovery: true,
         abortKey,
       })
+      if (!mountedRef.current) return
       setListWarning('')
       if (d.items.length === 0) {
         if (d.warnings?.length) setListWarning(d.warnings.join(' '))
         return
       }
-      setItems((prev) => {
-        const m = new Map<string, DouyinProfilePostRow>()
-        return mergeProfilePosts(prev, d.items)
-      })
+      setItems((prev) => mergeProfilePosts(prev, d.items))
       setNextCursor(d.cursor)
       setHasMore(d.hasMore)
       setListRestricted(false)
       if (d.warnings?.length) setListWarning(d.warnings.join(' '))
     } catch (e) {
+      if (!mountedRef.current) return
       setListWarning('')
       if (!cancelRequestedRef.current) setError(e instanceof Error ? e.message : String(e))
     } finally {
-      setBrowserBusy(false)
       loadAbortRef.current = null
       cancelRequestedRef.current = false
+      if (mountedRef.current) setBrowserBusy(false)
     }
   }
 
@@ -171,22 +216,31 @@ export function DouyinProfilePickerDialog({ profileUrl, settings, onClose, onQue
 
   const handleLoadMore = async () => {
     if (!hasMore || !nextCursor || paginationBusy || queueBusy || loadAllBusy || browserBusy) return
+    loadAbortRef.current?.abort()
+    const abortKey = `profile-load-more-${Date.now()}`
+    loadAbortRef.current = {
+      key: abortKey,
+      abort: () => {
+        void window.api?.douyinProfileListPostsAbort?.(abortKey)
+      },
+    }
+    cancelRequestedRef.current = false
     setPaginationBusy(true)
     setError('')
     setListWarning('')
     try {
       const d = await callList(nextCursor, undefined, {
         existingAwemeIds: items.map((x) => x.awemeId),
+        abortKey,
       })
-      setItems((prev) => {
-        const m = new Map<string, DouyinProfilePostRow>()
-        return mergeProfilePosts(prev, d.items)
-      })
+      if (!mountedRef.current || cancelRequestedRef.current) return
+      setItems((prev) => mergeProfilePosts(prev, d.items))
       setNextCursor(d.cursor)
       setHasMore(d.hasMore)
       setListRestricted(false)
       if (d.warnings?.length) setListWarning(d.warnings.join(' '))
     } catch (e) {
+      if (!mountedRef.current || cancelRequestedRef.current) return
       const code = e && typeof e === 'object' && 'code' in e ? String((e as { code?: string }).code) : ''
       if (code === 'PAGINATION_RESTRICTED') {
         setListRestricted(true)
@@ -195,7 +249,9 @@ export function DouyinProfilePickerDialog({ profileUrl, settings, onClose, onQue
       }
       setError(e instanceof Error ? e.message : String(e))
     } finally {
-      setPaginationBusy(false)
+      loadAbortRef.current = null
+      cancelRequestedRef.current = false
+      if (mountedRef.current) setPaginationBusy(false)
     }
   }
 
@@ -229,7 +285,7 @@ export function DouyinProfilePickerDialog({ profileUrl, settings, onClose, onQue
           existingAwemeIds: Array.from(merged.keys()),
           abortKey,
         })
-        if (cancelRequestedRef.current) throw new Error('aborted')
+        if (!mountedRef.current || cancelRequestedRef.current) throw new Error('aborted')
         for (const it of d.items) merged.set(it.awemeId, it)
         setItems(Array.from(merged.values()))
         setNextCursor(d.cursor)
@@ -243,13 +299,15 @@ export function DouyinProfilePickerDialog({ profileUrl, settings, onClose, onQue
         }
         if (!more || !cur) break
         await sleep(350 + Math.floor(Math.random() * 250))
-        if (cancelRequestedRef.current) throw new Error('aborted')
+        if (!mountedRef.current || cancelRequestedRef.current) throw new Error('aborted')
       }
+      if (!mountedRef.current) return
       if (pages >= MAX_LOAD_ALL_PAGES && !capNote) {
         capNote = t('douyin.stoppedPages', { count: MAX_LOAD_ALL_PAGES })
       }
       setLoadAllNote(capNote || (more && cur ? t('douyin.partialStopped') : t('douyin.listCompleteNote')))
     } catch (e) {
+      if (!mountedRef.current) return
       const msg = e instanceof Error ? e.message : String(e)
       const code = e && typeof e === 'object' && 'code' in e ? String((e as { code?: string }).code) : ''
       if (code === 'PAGINATION_RESTRICTED') {
@@ -260,9 +318,9 @@ export function DouyinProfilePickerDialog({ profileUrl, settings, onClose, onQue
       if (cancelRequestedRef.current || msg.toLowerCase().includes('abort')) aborted = true
       else setError(msg)
     } finally {
-      setLoadAllBusy(false)
       loadAbortRef.current = null
       cancelRequestedRef.current = false
+      if (mountedRef.current) setLoadAllBusy(false)
     }
   }
 
@@ -294,6 +352,7 @@ export function DouyinProfilePickerDialog({ profileUrl, settings, onClose, onQue
   }
 
   const handleDialogKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (isEditableTarget(event.target)) return
     if (!isSelectAllShortcut(event)) return
     event.preventDefault()
     event.stopPropagation()
@@ -334,6 +393,7 @@ export function DouyinProfilePickerDialog({ profileUrl, settings, onClose, onQue
         },
       }))
       const res = await window.api.startDownloadsBulk(tasks)
+      if (!mountedRef.current) return
       if (res.error) {
         setError(res.error)
         return
@@ -341,11 +401,34 @@ export function DouyinProfilePickerDialog({ profileUrl, settings, onClose, onQue
       onQueued?.({ skipped: res.data?.skipped, notice: res.data?.notice, ids: res.data?.ids })
       onClose()
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      if (mountedRef.current) setError(e instanceof Error ? e.message : String(e))
     } finally {
-      setQueueBusy(false)
+      if (mountedRef.current) setQueueBusy(false)
     }
   }
+
+  const renderProfileRow = (row: DouyinProfilePostRow) => {
+    const isOn = selected.has(row.awemeId)
+    const mediaLabel = row.mediaType === 'gallery' ? t('douyin.images', { count: row.imageCount ?? 0 })
+      : row.durationSec != null && row.durationSec > 0 ? formatDuration(row.durationSec) : t('douyin.video')
+    return (
+      <button type="button" key={row.awemeId} onClick={(event) => selectPost(row.awemeId, event)} aria-pressed={isOn} data-selected={isOn}
+        className="v-list-row mb-1 flex h-[76px] w-full items-center gap-3 rounded-button px-3 py-2 text-left">
+        <span className={cn('flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded border border-divider-strong', isOn && 'border-action bg-action text-action-fg')} aria-hidden>
+          {isOn && <Check className="h-3 w-3" strokeWidth={3} />}
+        </span>
+        <div className="h-14 w-14 shrink-0 overflow-hidden rounded-md bg-control"><ThumbnailImage src={row.cover} referer={profileUrl} /></div>
+        <div className="min-w-0 flex-1"><p className="line-clamp-2 text-[13px] font-medium leading-5">{/^Aweme \d+$/.test(row.title) ? t('ui.untitledPost') : row.title}</p><p className="mt-1 text-xs text-muted-foreground">{mediaLabel}</p></div>
+      </button>
+    )
+  }
+
+  const windowedFirst = items.length > PROFILE_WINDOW_THRESHOLD
+    ? Math.max(0, Math.floor(scrollTop / PROFILE_ROW_HEIGHT) - PROFILE_WINDOW_OVERSCAN)
+    : 0
+  const windowedLast = items.length > PROFILE_WINDOW_THRESHOLD
+    ? Math.min(items.length, Math.ceil((scrollTop + viewportHeight) / PROFILE_ROW_HEIGHT) + PROFILE_WINDOW_OVERSCAN)
+    : items.length
 
   const needsRecovery = listRestricted || Boolean(error) || (!loading && items.length === 0)
   const browserImport = (
@@ -356,7 +439,7 @@ export function DouyinProfilePickerDialog({ profileUrl, settings, onClose, onQue
   )
 
   return (
-    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4">
+    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4" role="presentation">
       <DialogShell ref={dialogRef} tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby="douyin-profile-picker-title"
         className="flex h-[min(720px,calc(100dvh-32px))] w-[min(820px,calc(100vw-32px))] flex-col outline-none" onKeyDownCapture={handleDialogKeyDown}>
         <header className="flex shrink-0 items-start justify-between gap-3 border-b border-divider-subtle px-5 py-4">
@@ -364,7 +447,7 @@ export function DouyinProfilePickerDialog({ profileUrl, settings, onClose, onQue
             <p className="mb-1 text-xs text-muted-foreground">{t('douyin.eyebrow')}</p>
             <h2 id="douyin-profile-picker-title" className="truncate text-base font-semibold">{profileLabel ? t('douyin.choosePostsNamed', { name: profileLabel }) : t('douyin.choosePosts')}</h2>
           </div>
-          <button type="button" onClick={onClose} aria-label={t('douyin.close')} className="v-button-ghost h-9 w-9 !p-0"><X className="h-4 w-4" aria-hidden /></button>
+          <button type="button" disabled={queueBusy} onClick={safeClose} aria-label={t('douyin.close')} className="v-button-ghost h-9 w-9 !p-0"><X className="h-4 w-4" aria-hidden /></button>
         </header>
 
         <div className="flex min-h-0 flex-1 flex-col px-5 py-3">
@@ -393,22 +476,16 @@ export function DouyinProfilePickerDialog({ profileUrl, settings, onClose, onQue
               </details>}
               {items.length === 0 ? <div className="flex min-h-0 flex-1 flex-col items-center justify-center py-6 text-center">
                 <p className="text-sm font-medium">{t('douyin.noPosts')}</p><p className="mt-1 text-xs text-muted-foreground">{t('douyin.noPostsHint')}</p>
-              </div> : <div className="min-h-0 flex-1 overflow-y-auto" aria-label={t('douyin.profilePosts')}>
-                <AnimatedList items={items} getKey={(row) => row.awemeId} animate={items.length <= 200}>
-                  {(row) => {
-                    const isOn = selected.has(row.awemeId)
-                    const mediaLabel = row.mediaType === 'gallery' ? t('douyin.images', { count: row.imageCount ?? 0 })
-                      : row.durationSec != null && row.durationSec > 0 ? formatDuration(row.durationSec) : t('douyin.video')
-                    return <button type="button" onClick={(event) => selectPost(row.awemeId, event)} aria-pressed={isOn} data-selected={isOn}
-                      className="v-list-row mb-1 flex min-h-[76px] w-full items-center gap-3 rounded-button px-3 py-2 text-left">
-                      <span className={cn('flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded border border-divider-strong', isOn && 'border-action bg-action text-action-fg')} aria-hidden>
-                        {isOn && <Check className="h-3 w-3" strokeWidth={3} />}
-                      </span>
-                      <div className="h-14 w-14 shrink-0 overflow-hidden rounded-md bg-control"><ThumbnailImage src={row.cover} referer={profileUrl} /></div>
-                      <div className="min-w-0 flex-1"><p className="line-clamp-2 text-[13px] font-medium leading-5">{/^Aweme \d+$/.test(row.title) ? t('ui.untitledPost') : row.title}</p><p className="mt-1 text-xs text-muted-foreground">{mediaLabel}</p></div>
-                    </button>
-                  }}
-                </AnimatedList>
+              </div> : <div ref={listScrollRef} onScroll={handleListScroll} className="min-h-0 flex-1 overflow-y-auto" aria-label={t('douyin.profilePosts')}>
+                {items.length > PROFILE_WINDOW_THRESHOLD ? (
+                  <div style={{ paddingTop: windowedFirst * PROFILE_ROW_HEIGHT, paddingBottom: (items.length - windowedLast) * PROFILE_ROW_HEIGHT }}>
+                    {items.slice(windowedFirst, windowedLast).map(renderProfileRow)}
+                  </div>
+                ) : (
+                  <AnimatedList items={items} getKey={(row) => row.awemeId} animate>
+                    {renderProfileRow}
+                  </AnimatedList>
+                )}
               </div>}
               {(hasMore || loadAllBusy || browserBusy) && <div className="flex shrink-0 flex-wrap items-center gap-2 pt-3">
                 {hasMore && <><button type="button" disabled={!canLoadMore} onClick={() => void handleLoadMore()} className="v-button-secondary">{paginationBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />}{t(paginationBusy ? 'douyin.loading' : 'douyin.loadMore')}</button>
@@ -424,7 +501,7 @@ export function DouyinProfilePickerDialog({ profileUrl, settings, onClose, onQue
           <div className="flex flex-wrap items-center justify-between gap-2">
             <p className="text-xs text-muted-foreground">{selectedCount === 0 ? t('ui.selectPrompt') : t('ui.keyboardHint')}</p>
             <div className="flex items-center gap-2">
-              <button type="button" onClick={onClose} className="v-button-ghost">{t('common.cancel')}</button>
+              <button type="button" disabled={queueBusy} onClick={safeClose} className="v-button-ghost">{t('common.cancel')}</button>
               <button type="button" disabled={selectedCount === 0 || listBusy || loading} onClick={() => void handleDownload()} className="v-button-primary">
                 {queueBusy ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : <Download className="h-4 w-4" aria-hidden />}
                 {queueBusy ? t('douyin.adding') : t('ui.downloadCount', { count: selectedCount })}

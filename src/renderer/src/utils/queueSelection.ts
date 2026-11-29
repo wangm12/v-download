@@ -20,11 +20,20 @@ export function getPlaylistIdFromSelectionId(selectionId: string): string | null
     : null
 }
 
+const DEFAULT_EXPANDED_PLAYLIST_VIEW_STATE: PlaylistViewState = Object.freeze({
+  expanded: true,
+  showAll: false
+})
+
+const DEFAULT_COLLAPSED_PLAYLIST_VIEW_STATE: PlaylistViewState = Object.freeze({
+  expanded: false,
+  showAll: false
+})
+
 export function defaultPlaylistViewState(downloadCount: number): PlaylistViewState {
-  return {
-    expanded: downloadCount <= COLLECTION_VISIBLE_LIMIT,
-    showAll: false
-  }
+  return downloadCount <= COLLECTION_VISIBLE_LIMIT
+    ? DEFAULT_EXPANDED_PLAYLIST_VIEW_STATE
+    : DEFAULT_COLLAPSED_PLAYLIST_VIEW_STATE
 }
 
 export function resolvePlaylistViewState(
@@ -87,9 +96,14 @@ export function expandQueueSelectionToDownloadIds(
 ): string[] {
   const playlistDownloads = new Map<string, string[]>()
   const downloadIds = new Set<string>()
+  const childDownloadIds = new Set<string>()
   for (const item of items) {
     if ('downloads' in item && Array.isArray(item.downloads)) {
-      playlistDownloads.set(item.id, item.downloads.map((download) => download.id))
+      const childIds = item.downloads.map((download) => {
+        childDownloadIds.add(download.id)
+        return download.id
+      })
+      playlistDownloads.set(item.id, childIds)
     } else {
       downloadIds.add(item.id)
     }
@@ -100,14 +114,8 @@ export function expandQueueSelectionToDownloadIds(
     const playlistId = getPlaylistIdFromSelectionId(selectionId)
     if (playlistId) {
       for (const id of playlistDownloads.get(playlistId) ?? []) expanded.add(id)
-    } else if (downloadIds.has(selectionId)) {
+    } else if (downloadIds.has(selectionId) || childDownloadIds.has(selectionId)) {
       expanded.add(selectionId)
-    } else {
-      // A playlist child may be hidden by the current preview state but is
-      // still a valid task selection until the queue prunes it.
-      for (const ids of playlistDownloads.values()) {
-        if (ids.includes(selectionId)) expanded.add(selectionId)
-      }
     }
   }
   return Array.from(expanded)

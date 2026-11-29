@@ -1,5 +1,8 @@
-import { app, BrowserWindow, dialog, Notification, protocol, Menu, Tray, nativeImage, screen, shell } from 'electron'
+import { app, BrowserWindow, dialog, Notification, powerMonitor, protocol, Menu, Tray, nativeImage, screen, session, shell } from 'electron'
 import { join } from 'path'
+import { pathToFileURL } from 'node:url'
+import { readdir, rm, stat } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { optimizer, is } from '@electron-toolkit/utils'
 import * as database from './database'
 import * as downloadManager from './downloadManager'
@@ -10,7 +13,11 @@ import { initializePoTokenServer, stopPoTokenServer } from './poTokenServer'
 import { reconcileYtdlpPathSetting } from './ytdlp'
 import { startLocalServer, stopLocalServer, setDownloadHandler, setMediaDownloadHandler, DownloadRequest, DownloadDispatchResult, LOCAL_SERVER_PORT } from './localServer'
 import { stopRemoteApiServer, syncRemoteApiServer } from './remoteApiServer'
-import { attachRemoteJobListener, configureRemoteJobStore, flushRemoteJobStore } from './remoteJobService'
+import { attachRemoteJobListener, configureRemoteJobStore, flushRemoteJobStore, stopRemoteJobService } from './remoteJobService'
+import { stopDouyinBrowserFetches } from './douyinBrowserFetch'
+import { stopDouyinProfileRecoveryBrowsers } from './douyinProfileBrowserRecovery'
+import { stopDouyinProfileExtension } from './douyinProfileExtension'
+import { stopDouyinResolveExtension } from './douyinResolveExtension'
 import * as settings from './settings'
 import { registerDownloadHandlers } from './ipc/downloads'
 import { registerSettingsHandlers } from './ipc/settings'
@@ -34,16 +41,22 @@ import { closeCompactWindow, showCompactWindow } from './compactWindowHost'
 import { stopDouyinBulkJobs } from './douyinBulkJobs'
 import { closeProxyDispatchers } from './httpClient'
 import { isCanonicalUserDataProfile } from './profilePaths'
+import {
+  THUMBNAIL_PROTOCOL,
+  pruneOrphanThumbnails,
+  registerThumbnailProtocolHandler,
+  stopThumbnailCache
+} from './thumbnailCache'
 
 app.setName('V-Download')
 
 let mainWindow: BrowserWindow | null = null
 let pendingYtdlUrl: string[] = []
 let pendingSessionInterrupted: { count: number; ids: string[] } | null = null
-let pendingMediaRequests = new Map<string, DownloadRequest>()
 let isQuitting = false
 let quitConfirmed = false
 let quitPromptOpen = false
+const MAX_TERMINAL_NOTIFY_ENTRIES = 500
 const lastTerminalNotify = new Map<string, string>()
 const activeOsNotifications = new Map<string, Notification>()
 
@@ -77,6 +90,10 @@ protocol.registerSchemesAsPrivileged([
   },
   {
     scheme: 'vdownload',
+    privileges: { standard: true, secure: true, supportFetchAPI: false }
+  },
+  {
+    scheme: THUMBNAIL_PROTOCOL,
     privileges: { standard: true, secure: true, supportFetchAPI: false }
   }
 ])
@@ -124,16 +141,20 @@ function createWindow(): void {
 
   downloadManager.setMainWindow(mainWindow)
 
+  const canonicalRendererFileUrl = pathToFileURL(join(__dirname, '../renderer/index.html')).href
   const allowedDevOrigin = is.dev && VITE_DEV_SERVER_URL
     ? (() => {
         try { return new URL(VITE_DEV_SERVER_URL).origin } catch { return null }
       })()
     : null
   const isAllowedRendererUrl = (url: string): boolean => {
-    if (url.startsWith('file://')) return true
-    return Boolean(allowedDevOrigin && (() => {
-      try { return new URL(url).origin === allowedDevOrigin } catch { return false }
-    })())
+    try {
+      const parsed = new URL(url)
+      if (`${parsed.origin}${parsed.pathname}` === canonicalRendererFileUrl) return true
+      return Boolean(allowedDevOrigin && parsed.origin === allowedDevOrigin)
+    } catch {
+      return false
+    }
   }
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   const blockExternalNavigation = (event: Electron.Event, url: string): void => {
@@ -251,6 +272,12 @@ function attachOsTaskNotifications(): void {
       return
     }
     if (lastTerminalNotify.get(task.id) === task.status) return
+    lastTerminalNotify.delete(task.id)
+    while (lastTerminalNotify.size >= MAX_TERMINAL_NOTIFY_ENTRIES) {
+      const oldest = lastTerminalNotify.keys().next().value
+      if (!oldest) break
+      lastTerminalNotify.delete(oldest)
+    }
     lastTerminalNotify.set(task.id, task.status)
     if (
       !shouldNotifyOs({
@@ -265,7 +292,12 @@ function attachOsTaskNotifications(): void {
     if (!Notification.isSupported()) return
     const copy = osNotificationCopy(task.status, task.title || '', getUiLanguage())
     let notification: Notification | null = null
+    let releaseTimer: ReturnType<typeof setTimeout> | null = null
     const releaseNotification = () => {
+      if (releaseTimer) {
+        clearTimeout(releaseTimer)
+        releaseTimer = null
+      }
       if (notification && activeOsNotifications.get(task.id) === notification) {
         activeOsNotifications.delete(task.id)
       }
@@ -285,6 +317,8 @@ function attachOsTaskNotifications(): void {
         })
       })
       activeOsNotifications.set(task.id, notification)
+      releaseTimer = setTimeout(releaseNotification, 30_000)
+      releaseTimer.unref?.()
       notification.show()
     } catch (error) {
       releaseNotification()
@@ -329,6 +363,31 @@ function handleYtdlUrl(url: string): void {
 function sendSessionInterrupted(): void {
   if (!pendingSessionInterrupted || !mainWindow || mainWindow.isDestroyed()) return
   mainWindow.webContents.send('session-interrupted', pendingSessionInterrupted)
+  pendingSessionInterrupted = null
+}
+
+async function sweepStaleTempArtifacts(): Promise<void> {
+  const cutoff = Date.now() - 24 * 60 * 60 * 1000
+  const sweepDir = async (dirPath: string, filter?: (name: string) => boolean): Promise<void> => {
+    const entries = await readdir(dirPath).catch(() => null)
+    if (!entries) return
+    for (const entry of entries) {
+      if (filter && !filter(entry)) continue
+      const fullPath = join(dirPath, entry)
+      const st = await stat(fullPath).catch(() => null)
+      if (!st || st.mtimeMs >= cutoff) continue
+      await rm(fullPath, { recursive: true, force: true }).catch(() => undefined)
+    }
+  }
+  await Promise.allSettled([
+    sweepDir(join(tmpdir(), 'v-download', 'yt-dlp-temp')),
+    sweepDir(join(tmpdir(), 'v-download', 'thumb-extract')),
+    sweepDir(join(app.getPath('userData'), 'tmp'), (name) => name.startsWith('vdl-cookies-')),
+    sweepDir(
+      join(app.getPath('userData'), 'engines', `${process.platform}-${process.arch}`),
+      (name) => /\.(download|candidate|extract|backup)$/.test(name) || name.includes('.extract')
+    )
+  ])
 }
 
 function showOrCreateWindow(): void {
@@ -439,6 +498,36 @@ app.whenReady().then(() => {
   }
 
   database.initDB()
+  registerThumbnailProtocolHandler()
+  if (app.isPackaged) {
+    const rendererUrl = pathToFileURL(join(__dirname, '../renderer/index.html')).href
+    session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+      if (details.url.split(/[?#]/)[0] !== rendererUrl) {
+        callback({ responseHeaders: details.responseHeaders })
+        return
+      }
+      callback({
+        responseHeaders: {
+          ...details.responseHeaders,
+          'Content-Security-Policy': [
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: https: blob: vdl-thumb:; connect-src 'self' ws://localhost:* http://localhost:* blob:; worker-src 'self' blob:; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+          ]
+        }
+      })
+    })
+  }
+  setTimeout(() => {
+    try {
+      void pruneOrphanThumbnails(database.getReferencedThumbnails())
+      database.maintenanceCheckpoint()
+    } catch {
+      /* ignore startup maintenance failure */
+    }
+    void sweepStaleTempArtifacts()
+  }, 5_000).unref?.()
+  powerMonitor.on('resume', () => {
+    worklog('system_resume', {})
+  })
   initializeNativeAuth()
   reconcileYtdlpPathSetting()
   const { recoveredIds } = downloadManager.loadFromDbAndRecover()
@@ -472,7 +561,7 @@ app.whenReady().then(() => {
   })
 
   createWindow()
-  void initializeUpdater(mainWindow).catch(() => undefined)
+  void initializeUpdater(() => mainWindow).catch(() => undefined)
 
   app.on('activate', () => {
     if (isQuitting) return
@@ -518,7 +607,8 @@ app.on('before-quit', (event) => {
     !quitConfirmed &&
     shouldWarnBeforeQuit({
       warnBeforeQuit: settings.get('warnBeforeQuit'),
-      statuses: downloadManager.getAll().map((task) => task.status)
+      statuses: downloadManager.getByStatus('downloading', 'resolving').map((task) => task.status),
+      hasActiveTranscodes: downloadManager.hasActiveTranscodes()
     })
   ) {
     event.preventDefault()
@@ -553,6 +643,7 @@ app.on('before-quit', (event) => {
   isQuitting = true
   closeCompactWindow()
   stopNativeAuthWindows()
+  stopThumbnailCache()
 
   const waitForShutdownStep = async (
     name: string,
@@ -579,24 +670,48 @@ app.on('before-quit', (event) => {
   }
 
   void (async () => {
+    stopDouyinProfileExtension()
+    stopDouyinResolveExtension()
     await Promise.all([
       waitForShutdownStep('local_server', stopLocalServer(), 3500),
       waitForShutdownStep('remote_api_server', stopRemoteApiServer(), 3500)
     ])
-    const [downloadsStopped, resolversStopped, childProcessesStopped] = await Promise.all([
+    const [
+      downloadsStopped,
+      resolversStopped,
+      remoteJobsStopped,
+      douyinBrowsersStopped,
+      douyinRecoveryStopped,
+      douyinBulkStopped,
+    ] = await Promise.all([
       waitForShutdownStep('active_downloads', downloadManager.stopActiveDownloads(), 20_000),
       waitForShutdownStep('info_resolvers', stopInfoResolutionManager(), 20_000),
-      waitForShutdownStep('managed_child_processes', stopManagedChildProcesses(), 20_000),
+      waitForShutdownStep('remote_jobs', stopRemoteJobService(), 20_000),
+      waitForShutdownStep('douyin_browsers', stopDouyinBrowserFetches(), 6_000),
+      waitForShutdownStep('douyin_profile_recovery', stopDouyinProfileRecoveryBrowsers(), 6_000),
       waitForShutdownStep('douyin_bulk_jobs', stopDouyinBulkJobs(), 6_000),
     ])
+    await waitForShutdownStep('po_token_provider', stopPoTokenServer(), 2500)
+    const childProcessesStopped = await waitForShutdownStep(
+      'managed_child_processes',
+      stopManagedChildProcesses(),
+      20_000
+    )
+    await waitForShutdownStep('proxy_http_clients', closeProxyDispatchers(), 3500)
     try {
       flushRemoteJobStore()
     } catch (error) {
       worklogError('remote_job_store_flush_failed', error)
     }
-    await waitForShutdownStep('po_token_provider', stopPoTokenServer(), 2500)
-    await waitForShutdownStep('proxy_http_clients', closeProxyDispatchers(), 3500)
-    if (downloadsStopped && resolversStopped && childProcessesStopped) {
+    if (
+      downloadsStopped &&
+      resolversStopped &&
+      remoteJobsStopped &&
+      douyinBrowsersStopped &&
+      douyinRecoveryStopped &&
+      douyinBulkStopped &&
+      childProcessesStopped
+    ) {
       try {
         database.closeDB()
       } catch (error) {

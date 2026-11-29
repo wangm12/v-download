@@ -188,7 +188,11 @@ export function resolveYtdlpOutputFilename(options: {
     return `%(playlist_index)03d - ${renderYtdlpFilenameTemplate(filenameTemplate)}`
   }
   if (options.outputTitle) {
-    const sanitized = options.outputTitle.replace(/[/\\?*:|"<>]/g, '-')
+    const sanitized = options.outputTitle
+      .replace(/[/\\?*:|"<>]/g, '-')
+      .replace(/%\(/g, '% (')
+      .replace(/^-+/, '')
+      .trim() || 'video'
     return `${sanitized}.%(ext)s`
   }
   return renderYtdlpFilenameTemplate(filenameTemplate)
@@ -216,11 +220,27 @@ export function isValidYouTubeUrl(url: string): boolean {
 const MEDIA_URL_REGEX = /\.(m3u8|mpd|mp4|webm|flv|mkv|mp3|m4a|aac|opus|ogg)(\?|#|$)/i
 
 export function isMediaUrl(url: string): boolean {
-  return MEDIA_URL_REGEX.test(url)
+  if (typeof url !== 'string' || /[\r\n\0]/.test(url)) return false
+  try {
+    const parsed = new URL(url.trim())
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
+    return MEDIA_URL_REGEX.test(parsed.href)
+  } catch {
+    return false
+  }
 }
 
 export function isValidDownloadUrl(url: string): boolean {
-  return isValidYouTubeUrl(url) || isMediaUrl(url) || /^https?:\/\/.+/i.test(url)
+  if (typeof url !== 'string') return false
+  const trimmed = url.trim()
+  if (!trimmed || /[\r\n\0]/.test(trimmed) || trimmed.startsWith('-')) return false
+  if (isValidYouTubeUrl(trimmed)) return true
+  try {
+    const parsed = new URL(trimmed)
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:'
+  } catch {
+    return false
+  }
 }
 
 export { classifyResolverError }
@@ -327,6 +347,10 @@ function isBilibiliUrl(url: string): boolean {
   return /bilibili\.com|b23\.tv/i.test(url)
 }
 
+function isRedditUrl(url: string): boolean {
+  return /(?:^|\/\/)(?:[^/]+\.)?reddit\.com\b|(?:^|\/\/)redd\.it\b/i.test(url)
+}
+
 /** Douyin extractor often needs main-site client hints in addition to cookies. */
 function appendDouyinYtdlpArgs(url: string, args: string[], explicitReferer?: string): void {
   if (!isDouyinUrl(url)) return
@@ -354,7 +378,7 @@ export function addYtdlpCookieArgs(url: string, args: string[], cookiesPath?: st
     args.push('--cookies-from-browser', resolvedCookiesBrowser())
     return
   }
-  if (isBilibiliUrl(url)) {
+  if (isBilibiliUrl(url) || isRedditUrl(url)) {
     if (cookiesPath && existsSync(cookiesPath)) {
       args.push('--cookies', cookiesPath)
     } else {
@@ -375,11 +399,11 @@ export async function fetchThumbnailForPageUrl(
 ): Promise<string> {
   if (isManagedChildShutdownRequested()) return ''
   const path = getYtdlpPath(ytdlpPath)
-  const args: string[] = ['--dump-json', '--no-download', '--no-warnings', '--no-check-certificate']
+  const args: string[] = ['--dump-json', '--no-download', '--no-warnings']
   addYtdlpCookieArgs(pageUrl, args, cookiesPath)
   appendYoutubeYtdlpArgs(pageUrl, args, await youtubeProviderOptions(pageUrl))
   appendDouyinYtdlpArgs(pageUrl, args)
-  args.push(pageUrl)
+  args.push('--', pageUrl)
 
   return new Promise((resolve) => {
     const proc = spawnManagedProcess(path, args, {
@@ -407,6 +431,7 @@ export async function fetchThumbnailForPageUrl(
       timedOut = true
       void stopProcess()
     }, YTDLP_THUMBNAIL_TIMEOUT_MS)
+    timeout.unref?.()
     proc.stdout?.on('data', (chunk: Buffer) => {
       const next = appendBoundedText(stdout, stdoutBytes, chunk, YTDLP_THUMBNAIL_STDOUT_MAX_BYTES)
       stdout = next.value
@@ -453,6 +478,7 @@ export async function fetchThumbnailForPageUrl(
 export function normalizeThumbnailUrl(url: string): string {
   const trimmed = url.trim()
   if (!trimmed) return ''
+  if (trimmed.startsWith('vdl-thumb:')) return trimmed
   if (trimmed.startsWith('http://')) return `https://${trimmed.slice('http://'.length)}`
   if (trimmed.startsWith('//')) return `https:${trimmed}`
   return trimmed
@@ -479,7 +505,7 @@ function parseVideoInfoFromJson(json: Record<string, unknown>): VideoInfo {
     return Number.isFinite(n) && n > 0 ? n : undefined
   }
   const thumbnails = json.thumbnails as Array<{ url: string }> | undefined
-  const rawThumbnail = thumbnails?.[0]?.url ?? (json.thumbnail as string) ?? ''
+  const rawThumbnail = (typeof json.thumbnail === 'string' && json.thumbnail) || thumbnails?.[thumbnails.length - 1]?.url || thumbnails?.[0]?.url || ''
   const thumbnail = normalizeThumbnailUrl(rawThumbnail)
   const formats = (json.formats as Array<Record<string, unknown>>) ?? []
   const formatInfos: FormatInfo[] = formats
@@ -561,8 +587,7 @@ export async function getVideoInfo(
   const args: string[] = [
     '--dump-json',
     '--no-download',
-    '--no-warnings',
-    '--no-check-certificate'
+    '--no-warnings'
   ]
 
   if (!extras?.omitCookies) addYtdlpCookieArgs(url, args, cookiesPath)
@@ -576,7 +601,7 @@ export async function getVideoInfo(
 
   appendDouyinYtdlpArgs(url, args)
 
-  args.push(url)
+  args.push('--', url)
 
   return new Promise((resolve, reject) => {
     const proc = spawnManagedProcess(path, args, {
@@ -924,12 +949,16 @@ export function parseYtdlpProgressLine(
   return { progress: null }
 }
 
-/** Every alternative must honor the requested height; never fall back to an unconstrained rendition. */
+/** Every alternative must honor the requested short-edge limit; never fall back to an unconstrained rendition. */
 export function videoFormatSelector(quality: DownloadQuality, preferMp4: boolean): string {
   const selectedQuality = normalizeDownloadQuality(quality)
-  const height = selectedQuality === 'best' ? '' : `[height<=${selectedQuality}]`
-  const compatible = preferMp4 ? `bv${height}[ext=mp4]+ba[ext=m4a]/` : ''
-  return `${compatible}bv${height}+ba/b${height}`
+  if (selectedQuality === 'best') {
+    return preferMp4 ? 'bv[ext=mp4]+ba[ext=m4a]/bv+ba/b' : 'bv+ba/b'
+  }
+  const portrait = `[aspect_ratio<1][width<=${selectedQuality}]`
+  const landscape = `[height<=${selectedQuality}]`
+  const compatible = preferMp4 ? `bv${portrait}[ext=mp4]+ba[ext=m4a]/bv${landscape}[ext=mp4]+ba[ext=m4a]/` : ''
+  return `${compatible}bv${portrait}+ba/bv${landscape}+ba/b${portrait}/b${landscape}`
 }
 
 export function download(
@@ -1027,13 +1056,12 @@ export function download(
     '--no-quiet',
     '--progress',
     '--no-warnings',
-    // Pinned recovery must not inherit ambient config disabling TLS or
-    // overriding its task-scoped proxy. All selected task options are explicit.
-    ...(options.recoveryRoute?.verifyCertificate ? ['--ignore-config'] : ['--no-check-certificate'])
+    // Pinned recovery must not inherit ambient config overriding its task-scoped proxy.
+    ...(options.recoveryRoute?.verifyCertificate ? ['--ignore-config'] : [])
   ]
 
   if (options.httpRetries !== undefined) args.push('--retries', String(options.httpRetries))
-  if (options.socketTimeout !== undefined) args.push('--socket-timeout', String(options.socketTimeout))
+  args.push('--socket-timeout', String(options.socketTimeout ?? 30))
 
   addYtdlpCookieArgs(url, args, cookiesPath)
   const resolvedProxy = options.recoveryRoute?.proxyUrl ?? normalizeProxyUrl(proxyUrl)
@@ -1112,7 +1140,7 @@ export function download(
 
   appendDouyinYtdlpArgs(url, args, referer)
 
-  args.push(hintDirectMediaUrl(url, mediaType))
+  args.push('--', hintDirectMediaUrl(url, mediaType))
 
   const proc = spawnManagedProcess(path, args, {
     stdio: ['ignore', 'pipe', 'pipe'],

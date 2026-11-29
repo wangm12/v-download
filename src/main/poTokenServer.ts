@@ -157,8 +157,12 @@ export function ensurePoTokenProvider(): Promise<PoTokenProviderResult> {
       }
     }
 
-    if (result.status === 'ready' && child && child.exitCode === null) activeResult = result
-    else if (result.status === 'ready') result = { status: 'unavailable', reason: 'provider exited during startup' }
+    if (result.status === 'ready' && child && child.exitCode === null) {
+      activeResult = result
+      restartUsed = false
+    } else if (result.status === 'ready') {
+      result = { status: 'unavailable', reason: 'provider exited during startup' }
+    }
     return result
   })().finally(() => { ensurePromise = null })
   return ensurePromise!

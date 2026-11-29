@@ -170,11 +170,15 @@ function stopPosixWrapper(proc: ChildProcess): () => Promise<boolean> {
     }
   }
 
+  const cleanupPidStream = () => {
+    workerPidStream?.removeListener('data', onPidData)
+  }
   workerPidStream?.on('data', onPidData)
-  workerPidStream?.once('end', () => settleWorkerPid())
-  workerPidStream?.once('error', () => settleWorkerPid())
+  workerPidStream?.once('end', () => { cleanupPidStream(); settleWorkerPid() })
+  workerPidStream?.once('error', () => { cleanupPidStream(); settleWorkerPid() })
   control?.on('error', () => {})
   proc.once('close', () => {
+    cleanupPidStream()
     // ChildProcess terminators can be called well after `close` (the provider
     // keeps its ChildProcess reference). Retire the numeric PGID here so an old
     // handle can never signal an unrelated process group that later reused it.
@@ -200,11 +204,16 @@ function stopPosixWrapper(proc: ChildProcess): () => Promise<boolean> {
     if (workerPid != null) beginWorkerTermination()
 
     stopPromise = (async () => {
+      let pidWaitTimer: ReturnType<typeof setTimeout> | undefined
       const pid = await Promise.race([
         workerPidReady,
         closed.then(() => undefined),
-        new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 500))
+        new Promise<undefined>((resolve) => {
+          pidWaitTimer = setTimeout(() => resolve(undefined), 500)
+          pidWaitTimer.unref?.()
+        })
       ])
+      if (pidWaitTimer) clearTimeout(pidWaitTimer)
       if (typeof pid === 'number' && workerPid == null && !closeSettled) workerPid = pid
       if (workerPid != null) beginWorkerTermination()
 
@@ -221,10 +230,15 @@ function stopPosixWrapper(proc: ChildProcess): () => Promise<boolean> {
       if (!closedInTime) {
         signalGroup(workerPid, 'SIGKILL')
         try { proc.kill('SIGKILL') } catch { /* wrapper already exited */ }
+        let killWaitTimer: ReturnType<typeof setTimeout> | undefined
         await Promise.race([
           closed,
-          new Promise<void>((resolve) => setTimeout(resolve, 2500))
+          new Promise<void>((resolve) => {
+            killWaitTimer = setTimeout(resolve, 2500)
+            killWaitTimer.unref?.()
+          })
         ])
+        if (killWaitTimer) clearTimeout(killWaitTimer)
       }
       if (escalationTimer) clearTimeout(escalationTimer)
       return closeSettled && workerGroupStoppedAtClose

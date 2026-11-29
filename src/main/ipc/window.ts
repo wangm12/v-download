@@ -162,9 +162,21 @@ export function registerWindowHandlers(ctx: WindowContext): void {
     }
   })
 
+const BLOCKED_OPEN_EXTENSIONS = new Set([
+  '.sh', '.command', '.app', '.exe', '.bat', '.cmd', '.vbs', '.vbe',
+  '.ps1', '.psm1', '.msi', '.msp', '.pkg', '.dmg', '.scr', '.jar',
+  '.py', '.rb', '.pl', '.js', '.mjs', '.cjs', '.wsf', '.hta'
+])
+
   ipcMain.handle('open-file', async (_event, path: unknown) => {
     try {
       const safePath = safeDownloadPath(path); if (!safePath) return { ok: false, error: 'File is outside the download folder' }
+      const lower = safePath.toLowerCase()
+      for (const ext of BLOCKED_OPEN_EXTENSIONS) {
+        if (lower.endsWith(ext)) {
+          return { ok: false, error: 'Executable and script files cannot be launched directly; reveal in folder instead' }
+        }
+      }
       const openError = await shell.openPath(safePath)
       if (openError) return { ok: false, error: openError }
       return { ok: true }
@@ -174,11 +186,15 @@ export function registerWindowHandlers(ctx: WindowContext): void {
   })
 
   ipcMain.handle('select-download-folder', async (event) => {
-    const win = BrowserWindow.fromWebContents(event.sender) ?? ctx.getMainWindow() ?? undefined
-    const result = await dialog.showOpenDialog(win!, {
+    const candidate = BrowserWindow.fromWebContents(event.sender) ?? ctx.getMainWindow()
+    const win = candidate && !candidate.isDestroyed() ? candidate : undefined
+    const dialogOpts: Electron.OpenDialogOptions = {
       properties: ['openDirectory'],
       title: 'Select Download Location'
-    })
+    }
+    const result = win
+      ? await dialog.showOpenDialog(win, dialogOpts)
+      : await dialog.showOpenDialog(dialogOpts)
     if (!result.canceled && result.filePaths[0]) {
       return result.filePaths[0]
     }
@@ -209,10 +225,11 @@ export function registerWindowHandlers(ctx: WindowContext): void {
   })
 
   ipcMain.handle('install-chrome-extension', async (event) => {
-    const win = BrowserWindow.fromWebContents(event.sender) ?? ctx.getMainWindow() ?? undefined
+    const candidate = BrowserWindow.fromWebContents(event.sender) ?? ctx.getMainWindow()
+    const win = candidate && !candidate.isDestroyed() ? candidate : undefined
     const extensionPath = resolveExtensionDir()
     if (!extensionPath) {
-      await dialog.showMessageBox(win!, {
+      const missingOpts: Electron.MessageBoxOptions = {
         type: 'error',
         title: 'Extension not found',
         message: 'Could not locate the V-Download extension folder',
@@ -221,7 +238,8 @@ export function registerWindowHandlers(ctx: WindowContext): void {
           'In a packaged app it should be at:\n' +
           'V-Download.app → Contents → Resources → extension',
         buttons: ['OK'],
-      })
+      }
+      await (win ? dialog.showMessageBox(win, missingOpts) : dialog.showMessageBox(missingOpts))
       return { ok: false, error: 'Extension folder not found' }
     }
 
@@ -232,7 +250,7 @@ export function registerWindowHandlers(ctx: WindowContext): void {
       ? 'Chrome Extensions should have opened.'
       : `Open ${CHROME_EXTENSIONS_URL} in Chrome manually.`
 
-    const result = await dialog.showMessageBox(win!, {
+    const readyOpts: Electron.MessageBoxOptions = {
       type: 'info',
       title: 'Install Chrome Extension',
       message: 'Extension folder ready — load it in Chrome',
@@ -244,7 +262,8 @@ export function registerWindowHandlers(ctx: WindowContext): void {
       buttons: openedFolder ? ['Open folder again', 'OK'] : ['OK'],
       defaultId: openedFolder ? 1 : 0,
       cancelId: openedFolder ? 1 : 0,
-    })
+    }
+    const result = await (win ? dialog.showMessageBox(win, readyOpts) : dialog.showMessageBox(readyOpts))
 
     if (openedFolder && result.response === 0) {
       await shell.openPath(extensionPath)

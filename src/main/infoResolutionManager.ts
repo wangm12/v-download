@@ -18,14 +18,30 @@ type ActiveResolve = {
 }
 
 const MAX_CONCURRENT_RESOLVERS = 2
+const MAX_READY_RESULTS = 64
+const READY_RESULT_TTL_MS = 30 * 60_000
 /** A resolver must never leave a task (and a hidden browser) running forever. */
 export const INFO_RESOLVE_TIMEOUT_MS = 90_000
 let scheduler: InfoResolutionScheduler | null = null
 const active = new Map<string, ActiveResolve>()
-const readyResults = new Map<string, InfoResolveEvent>()
+const readyResults = new Map<string, { event: InfoResolveEvent; storedAt: number }>()
 const resolverRuns = new Set<Promise<void>>()
 let stoppingResolvers = false
 let stopResolversPromise: Promise<void> | null = null
+
+function storeReadyResult(id: string, event: InfoResolveEvent): void {
+  const now = Date.now()
+  for (const [key, entry] of readyResults.entries()) {
+    if (now - entry.storedAt > READY_RESULT_TTL_MS) readyResults.delete(key)
+  }
+  readyResults.delete(id)
+  while (readyResults.size >= MAX_READY_RESULTS) {
+    const oldest = readyResults.keys().next().value
+    if (!oldest) break
+    readyResults.delete(oldest)
+  }
+  readyResults.set(id, { event, storedAt: now })
+}
 
 function getTask(id: string): downloadManager.DownloadTask | undefined {
   return downloadManager.getById(id)
@@ -54,7 +70,7 @@ function emitResult(task: downloadManager.DownloadTask, result: VideoInfoResolve
     ...(result.data !== undefined ? { data: result.data } : {}),
     ...(result.error ? { error: result.error } : {})
   }
-  if (result.data !== undefined) readyResults.set(task.id, event)
+  if (result.data !== undefined) storeReadyResult(task.id, event)
   downloadManager.emitInfoResolveResult(event)
 }
 
@@ -73,14 +89,18 @@ async function resolveOne(id: string): Promise<void> {
   active.set(id, { controller })
   let timedOut = false
   let timeout: ReturnType<typeof setTimeout> | undefined
+  let resolution: Promise<VideoInfoResolveResult> | null = null
   try {
-    const resolution = resolveVideoInfo(task.url, controller.signal)
+    resolution = resolveVideoInfo(task.url, controller.signal)
+    // Prevent unhandled rejection when timeout wins the race before resolution settles.
+    resolution.catch(() => undefined)
     const timeoutResult = new Promise<VideoInfoResolveResult>((_, reject) => {
       timeout = setTimeout(() => {
         timedOut = true
         controller.abort()
         reject(new Error(`Resolution timed out after ${Math.round(INFO_RESOLVE_TIMEOUT_MS / 1000)} seconds`))
       }, INFO_RESOLVE_TIMEOUT_MS)
+      timeout.unref?.()
     })
     const result = await Promise.race([resolution, timeoutResult])
     const current = getTask(id)
@@ -107,13 +127,22 @@ async function resolveOne(id: string): Promise<void> {
         console.warn(`[info-resolve] ${id.slice(0, 8)} timed out; marking task retryable`)
         failAndEmit(id, message)
       }
-      return
+    } else if (!controller.signal.aborted && !isAbortError(error) && isResolverTask(current) && current?.status === 'resolving') {
+      const message = error instanceof Error ? error.message : String(error)
+      failAndEmit(id, message)
     }
-    if (controller.signal.aborted || isAbortError(error) || !isResolverTask(current) || current?.status !== 'resolving') return
-    const message = error instanceof Error ? error.message : String(error)
-    failAndEmit(id, message)
   } finally {
     if (timeout) clearTimeout(timeout)
+    if (resolution) {
+      // Wait briefly for underlying cleanup (child process / browser window) before releasing resolverRuns.
+      await Promise.race([
+        resolution.catch(() => undefined),
+        new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, 3_000)
+          t.unref?.()
+        })
+      ])
+    }
     if (active.get(id)?.controller === controller) active.delete(id)
   }
 }
@@ -174,15 +203,27 @@ export function resumePersistedInfoResolves(): void {
 }
 
 export function getPendingInfoResolveResults(): InfoResolveEvent[] {
-  return [...readyResults.values()].filter((event) => {
-    const task = getTask(event.id)
-    return Boolean(task && task.status === 'ready' && isResolverTask(task))
-  })
+  const now = Date.now()
+  const out: InfoResolveEvent[] = []
+  for (const [id, entry] of readyResults.entries()) {
+    const task = getTask(id)
+    if (!task || task.status !== 'ready' || !isResolverTask(task) || now - entry.storedAt > READY_RESULT_TTL_MS) {
+      readyResults.delete(id)
+      continue
+    }
+    out.push(entry.event)
+  }
+  return out
 }
 
 export function hasReadyResult(id: string): boolean {
-  const event = readyResults.get(id)
-  return Boolean(event && event.data !== undefined && !event.error)
+  const entry = readyResults.get(id)
+  if (!entry) return false
+  if (Date.now() - entry.storedAt > READY_RESULT_TTL_MS) {
+    readyResults.delete(id)
+    return false
+  }
+  return entry.event.data !== undefined && !entry.event.error
 }
 
 export function ensureInfoResolveReady(id: string): boolean {

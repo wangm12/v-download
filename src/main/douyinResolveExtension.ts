@@ -1,4 +1,4 @@
-import { randomBytes } from 'crypto'
+import { createHash, randomBytes } from 'crypto'
 import { readFileSync, realpathSync } from 'fs'
 import { join } from 'path'
 import type { DouyinMediaResult } from './douyin'
@@ -55,7 +55,14 @@ export const EXTENSION_RESOLVE_RESULT_TIMEOUT_MS = 20_000
 const REQUEST_ID_RE = /^[a-f0-9]{20,80}$/i
 const EXTENSION_ID_RE = /^[a-p]{32}$/
 const MAX_URL_LENGTH = 8192
+const MAX_PENDING_RESOLVE_REQUESTS = 64
 const pending = new Map<string, PendingRequest>()
+
+export function stopDouyinResolveExtension(): void {
+  for (const requestId of [...pending.keys()]) {
+    cancelPending(requestId, 'Application is shutting down')
+  }
+}
 const completedResults = new Map<string, { fingerprint: string; expiresAt: number }>()
 const COMPLETED_RESULT_TTL_MS = 5 * 60_000
 const MAX_COMPLETED_RESULTS = 512
@@ -180,6 +187,7 @@ function startResultTimer(requestId: string): void {
       error: 'V-Download Chrome extension opened the Douyin page but did not return media information in time.'
     })
   }, EXTENSION_RESOLVE_RESULT_TIMEOUT_MS)
+  current.resultTimer.unref?.()
 }
 
 function settleResult(requestId: string, value: PendingResolveResult): boolean {
@@ -275,6 +283,12 @@ export function beginDouyinResolveExtensionRequest(options: { url: string }): {
       'V-Download Chrome extension did not acknowledge the request. Reload V-Download in chrome://extensions, then retry.'
     )
   }, EXTENSION_RESOLVE_ACK_TIMEOUT_MS)
+  ackTimer.unref?.()
+  while (pending.size >= MAX_PENDING_RESOLVE_REQUESTS) {
+    const oldestKey = pending.keys().next().value
+    if (!oldestKey) break
+    cancelPending(oldestKey, 'Superseded by newer Douyin resolve request.')
+  }
   pending.set(requestId, { command, resolveAck, resolveResult, ackTimer, resultTimer: null })
 
   const cancel = (reason = 'Douyin browser resolution was cancelled.') => {
@@ -313,7 +327,7 @@ export function completeDouyinResolveExtensionRequest(raw: unknown): boolean {
   const requestId = String((raw as Record<string, unknown>).requestId ?? '').trim().toLowerCase()
   if (!REQUEST_ID_RE.test(requestId)) return false
   const result = normalizeResult(raw)
-  const fingerprint = JSON.stringify(result)
+  const fingerprint = createHash('sha256').update(JSON.stringify(result)).digest('hex')
   const previous = completedResults.get(requestId)
   if (previous && previous.expiresAt > Date.now()) {
     return previous.fingerprint === fingerprint

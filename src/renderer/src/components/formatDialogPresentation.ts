@@ -1,3 +1,4 @@
+import { effectiveVideoHeight } from '@v-download/shared'
 import { translate } from '../../../i18n/catalog'
 import type { VideoInfo } from '@/types'
 
@@ -45,7 +46,7 @@ export function getPresentationCandidates(
     if (formatKind !== kind) continue
     const quality = kind === 'audio'
       ? Math.round(format.abr ?? format.bitrate ?? format.tbr ?? safeQuality(defaultQuality, defaultQuality))
-      : format.height ?? safeQuality(defaultQuality, defaultQuality)
+      : effectiveVideoHeight(format) ?? safeQuality(defaultQuality, defaultQuality)
     const key = candidateKey(format, kind)
     const existing = merged.get(key)
     const existingIsExact = Boolean(existing?.filesize && existing.filesize > 0)
@@ -71,7 +72,7 @@ export function getDefaultSelectedKey(candidates: Array<Pick<PresentationCandida
 }
 
 export const INCLUDE_NOTE_CHECKBOX_LABEL = 'Save caption as Markdown'
-export const DEFAULT_INCLUDE_NOTE = true
+export const DEFAULT_INCLUDE_NOTE = false
 export const ADVANCED_DISCLOSURE_LABEL = 'Advanced'
 export const TASK_PROXY_LABEL = 'Proxy for this task'
 export const TASK_HEADERS_LABEL = 'Extra headers'

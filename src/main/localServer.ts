@@ -222,7 +222,11 @@ function respondRequestError(res: ServerResponse, error: unknown, fallback: stri
     ? (error as { code?: unknown }).code
     : undefined
   if (code === 'payload_too_large') {
-    json(res, 413, { error: 'Request body too large' })
+    if (!res.destroyed && !res.writableEnded && !res.headersSent) {
+      res.setHeader('Connection', 'close')
+      json(res, 413, { error: 'Request body too large' })
+    }
+    res.req?.destroy()
     return
   }
   json(res, 400, { error: fallback })
@@ -362,7 +366,12 @@ export function startLocalServer(): void {
   <p style="color:#555;font-size:0.875rem">Use <strong>Chrome</strong> with the V-Download extension. If this page does not update, leave Chrome open — sync also runs automatically within about a minute.</p>
 </body>
 </html>`
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'",
+        'X-Frame-Options': 'DENY'
+      })
       res.end(html)
       return
     }
@@ -396,7 +405,12 @@ export function startLocalServer(): void {
   <p style="color:#555;font-size:0.875rem">The extension will use your normal logged-in Douyin tab. No separate headless browser is started.</p>
 </body>
 </html>`
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'",
+        'X-Frame-Options': 'DENY'
+      })
       res.end(html)
       return
     }
@@ -486,7 +500,9 @@ export function startLocalServer(): void {
           }
         }
       } catch (error) {
-        json(res, pathname === '/media-inspect' ? 422 : 409, { error: error instanceof Error ? error.message : 'Media request failed' })
+        if (!res.destroyed && !res.writableEnded && !res.headersSent) {
+          json(res, pathname === '/media-inspect' ? 422 : 409, { error: error instanceof Error ? error.message : 'Media request failed' })
+        }
       } finally { res.removeListener('close', abort) }
       return
     }

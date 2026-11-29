@@ -49,10 +49,14 @@ const DEFAULT_SETTINGS: SettingsData = {
 
 export function useSettings() {
   const [settings, setSettings] = useState<SettingsData>(DEFAULT_SETTINGS)
+  const [loaded, setLoaded] = useState(false)
   const readVersionRef = useRef(0)
 
   const loadSettings = useCallback(() => {
-    if (typeof window === 'undefined' || !window.api) return
+    if (typeof window === 'undefined' || !window.api) {
+      setLoaded(true)
+      return
+    }
     const requestVersion = ++readVersionRef.current
     void window.api.getSettings().then((res) => {
       if (requestVersion !== readVersionRef.current) return
@@ -61,7 +65,9 @@ export function useSettings() {
         setSettings((prev) => ({ ...prev, ...data }))
         if (data.uiLanguage) syncLanguageFromSettings(data.uiLanguage)
       }
-    }).catch(() => undefined)
+    }).catch(() => undefined).finally(() => {
+      if (requestVersion === readVersionRef.current) setLoaded(true)
+    })
   }, [])
 
   useEffect(() => {
@@ -71,5 +77,5 @@ export function useSettings() {
     return unsub
   }, [loadSettings])
 
-  return { settings, loadSettings }
+  return { settings, loaded, loadSettings }
 }

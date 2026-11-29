@@ -122,10 +122,23 @@ export function useUrlHandler(settings: SettingsData) {
 
   const dialogOpenRef = useRef(false)
   const pendingResolverIdRef = useRef<string | null>(null)
+  const collectionResolverIdRef = useRef<string | null>(null)
   const readyResultsRef = useRef(new Map<string, InfoResolveResult>())
   const consumedProfileResultsRef = useRef(new Set<string>())
   const promotionInFlightRef = useRef(new Set<string>())
   const readyOrderRef = useRef<string[]>([])
+  const queuedDirectPickerSeqRef = useRef(0)
+
+  const markConsumedProfileResult = useCallback((id: string) => {
+    const consumed = consumedProfileResultsRef.current
+    if (consumed.has(id)) {
+      consumed.delete(id)
+    } else if (consumed.size >= 256) {
+      const oldest = consumed.values().next().value
+      if (oldest !== undefined) consumed.delete(oldest)
+    }
+    consumed.add(id)
+  }, [])
 
   const refreshDialogQueueCount = useCallback(() => {
     setDialogQueueCount(readyOrderRef.current.length)
@@ -147,17 +160,21 @@ export function useUrlHandler(settings: SettingsData) {
       setDouyinProfileUrl(profileUrl)
       setShowDouyinProfilePicker(true)
       dialogOpenRef.current = true
-      consumedProfileResultsRef.current.add(id)
+      markConsumedProfileResult(id)
       readyResultsRef.current.delete(id)
-      // This row only resolved a short link. The picker creates the individual download tasks.
-      void window.api.deleteTasks([id]).catch((error: unknown) => {
-        setErrorMsg(ipcErrorMessage(error, 'Could not remove the resolved profile link from the queue'))
-      })
+      // Synthetic queued dialogs (not backed by a main-process task) do not need deleteTasks.
+      if (!id.startsWith('__queued_picker_:')) {
+        // This row only resolved a short link. The picker creates the individual download tasks.
+        void window.api.deleteTasks([id]).catch((error: unknown) => {
+          setErrorMsg(ipcErrorMessage(error, 'Could not remove the resolved profile link from the queue'))
+        })
+      }
       return true
     }
     const rawInfo = result.data as Record<string, unknown>
     const entries = rawInfo?.entries as unknown[] | undefined
     if (Array.isArray(entries) && entries.length > 1) {
+      collectionResolverIdRef.current = id
       setCollectionPickerUrl(result.url.trim())
       setShowCollectionPicker(true)
       dialogOpenRef.current = true
@@ -173,7 +190,7 @@ export function useUrlHandler(settings: SettingsData) {
     setShowFormatDialog(true)
     dialogOpenRef.current = true
     return true
-  }, [removeReadyId])
+  }, [markConsumedProfileResult, removeReadyId])
 
   const advanceDialogQueue = useCallback(() => {
     if (dialogOpenRef.current) return
@@ -208,6 +225,10 @@ export function useUrlHandler(settings: SettingsData) {
   }, [advanceDialogQueue])
 
   const closeCollectionPicker = useCallback(() => {
+    if (collectionResolverIdRef.current) {
+      readyResultsRef.current.delete(collectionResolverIdRef.current)
+      collectionResolverIdRef.current = null
+    }
     setShowCollectionPicker(false)
     setCollectionPickerUrl('')
     dialogOpenRef.current = false
@@ -215,6 +236,9 @@ export function useUrlHandler(settings: SettingsData) {
   }, [advanceDialogQueue])
 
   const clearQueue = useCallback(() => {
+    for (const queuedId of readyOrderRef.current) {
+      readyResultsRef.current.delete(queuedId)
+    }
     readyOrderRef.current = []
     refreshDialogQueueCount()
   }, [refreshDialogQueueCount])
@@ -288,7 +312,8 @@ export function useUrlHandler(settings: SettingsData) {
     const entries = rawInfo?.entries as unknown[] | undefined
     if (Array.isArray(entries) && entries.length > 1) {
       readyResultsRef.current.set(result.id, result)
-      if (result.autoStart) {
+      if (result.autoStart && !dialogOpenRef.current) {
+        collectionResolverIdRef.current = result.id
         setCollectionPickerUrl(result.url.trim())
         setShowCollectionPicker(true)
         dialogOpenRef.current = true
@@ -312,15 +337,20 @@ export function useUrlHandler(settings: SettingsData) {
     advanceDialogQueue()
   }, [advanceDialogQueue, promoteResolvedInfo, refreshDialogQueueCount])
 
+  const handleResolveResultRef = useRef(handleResolveResult)
+  handleResolveResultRef.current = handleResolveResult
+
   useEffect(() => {
     if (!window.api?.onInfoResolveResult) return
-    const unsubscribe = window.api.onInfoResolveResult(handleResolveResult)
+    const unsubscribe = window.api.onInfoResolveResult((raw: unknown) => {
+      handleResolveResultRef.current(raw)
+    })
     void window.api.getInfoResolveResults?.().then((response) => {
       const results = (response as { data?: unknown[] })?.data
-      if (Array.isArray(results)) results.forEach(handleResolveResult)
+      if (Array.isArray(results)) results.forEach((raw) => handleResolveResultRef.current(raw))
     }).catch(() => undefined)
     return unsubscribe
-  }, [handleResolveResult])
+  }, [])
 
   const selectReadyResolve = useCallback((id: string) => {
     if (dialogOpenRef.current) return
@@ -394,6 +424,18 @@ export function useUrlHandler(settings: SettingsData) {
 
     const profileUrl = normalizeDouyinProfileUrl(url)
     if (!meta?.forceNew && profileUrl) {
+      if (dialogOpenRef.current) {
+        const queuedId = `__queued_picker_:${++queuedDirectPickerSeqRef.current}`
+        readyResultsRef.current.set(queuedId, {
+          id: queuedId,
+          url: profileUrl,
+          autoStart: false,
+          data: { douyinProfileUrl: profileUrl }
+        })
+        readyOrderRef.current.push(queuedId)
+        refreshDialogQueueCount()
+        return
+      }
       setErrorMsg('')
       setDouyinProfileUrl(profileUrl)
       setShowDouyinProfilePicker(true)
@@ -402,6 +444,19 @@ export function useUrlHandler(settings: SettingsData) {
     }
 
     if (!meta?.forceNew && shouldOpenCollectionPicker(url)) {
+      if (dialogOpenRef.current) {
+        const queuedId = `__queued_picker_:${++queuedDirectPickerSeqRef.current}`
+        readyResultsRef.current.set(queuedId, {
+          id: queuedId,
+          url,
+          autoStart: false,
+          data: { entries: [null, null] }
+        })
+        readyOrderRef.current.push(queuedId)
+        refreshDialogQueueCount()
+        return
+      }
+      collectionResolverIdRef.current = null
       setCollectionPickerUrl(url)
       setShowCollectionPicker(true)
       dialogOpenRef.current = true

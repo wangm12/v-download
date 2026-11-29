@@ -4,6 +4,7 @@ import { probeMediaMetadata } from './ffprobe'
 import { directMediaHeaders, ffprobeExecutable } from './ffmpegDownload'
 import { hlsResources, inspectedProbeFacts } from './mediaInspectionModel'
 import { classifyResolverError, isAdaptiveMediaInput, sanitizeResolverError } from './mediaResolver'
+import { assertSafeRemoteUrl } from './securityValidation'
 import * as settings from './settings'
 
 export interface CapturedMediaInput {
@@ -20,6 +21,8 @@ let activeInspections = 0
 /** Explicit user action only. No cache of expiring URLs or authentication facts. */
 export async function inspectCapturedMedia(input: CapturedMediaInput, signal?: AbortSignal): Promise<MediaInspection> {
   if (activeInspections >= 2) throw new Error('Two media inspections are already running. Try again shortly.')
+  const safe = await assertSafeRemoteUrl(input.url)
+  if (!safe) throw new Error('Unsafe or unsupported media URL')
   activeInspections++
   try {
     const result: MediaInspection = { version: 1, inspectedAt: new Date().toISOString(), url: input.url,
@@ -46,7 +49,7 @@ export async function inspectCapturedMedia(input: CapturedMediaInput, signal?: A
       '-headers', Object.entries(headers).map(([k, v]) => `${k}: ${v}\r\n`).join(''),
       ...(proxyUrl ? ['-http_proxy', proxyUrl] : []),
       '-show_entries', 'stream=index,codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate:stream_tags=language:format=duration',
-      '-of', 'json', input.url
+      '-of', 'json', '-i', input.url
     ], { stdio: ['ignore', 'pipe', 'pipe'] }, signal)
     if (probe.ok) {
       const facts = inspectedProbeFacts(probe.metadata)

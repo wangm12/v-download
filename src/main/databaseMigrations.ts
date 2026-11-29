@@ -1,6 +1,6 @@
 import type Database from 'better-sqlite3'
 
-export const CURRENT_SCHEMA_VERSION = 4
+export const CURRENT_SCHEMA_VERSION = 5
 
 /** Apply all database migrations exactly once, preserving existing rows. */
 export function migrateDatabase(database: Database.Database): void {
@@ -40,6 +40,14 @@ export function migrateDatabase(database: Database.Database): void {
       if (!columns.some(({ name }) => name === 'selection_key')) database.exec('ALTER TABLE downloads ADD COLUMN selection_key TEXT')
       database.exec('CREATE INDEX IF NOT EXISTS idx_downloads_selection_key ON downloads(selection_key)')
       database.prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)').run(4, new Date().toISOString())
+    }
+    if (!applied.has(5)) {
+      database.exec(`
+        CREATE INDEX IF NOT EXISTS idx_downloads_created_at ON downloads(created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_downloads_status_created ON downloads(status, created_at);
+        CREATE INDEX IF NOT EXISTS idx_downloads_selection_created ON downloads(selection_key, created_at DESC);
+      `)
+      database.prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)').run(5, new Date().toISOString())
     }
 
   })

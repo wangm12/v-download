@@ -1,16 +1,16 @@
 import { videoFacts } from './probeStreamFacts'
 import { basename, dirname, extname, join } from 'path'
 import { mkdir } from 'fs/promises'
-import { audioLanguageMatches, sourceVideoMatches, type DownloadSelection } from '@v-download/shared'
+import { audioLanguageMatches, effectiveVideoHeight, sourceVideoMatches, type DownloadSelection } from '@v-download/shared'
 import { probeMediaMetadata } from './ffprobe'
 import { ffprobeExecutable } from './ffmpegDownload'
 import * as settings from './settings'
 import { transcodeFile } from './transcodeManager'
 
-type Stream = { index: number; codec_type: string; codec_name?: string; height?: number; avg_frame_rate?: string; r_frame_rate?: string; color_transfer?: string; tags?: { language?: string } }
+type Stream = { index: number; codec_type: string; codec_name?: string; width?: number; height?: number; avg_frame_rate?: string; r_frame_rate?: string; color_transfer?: string; tags?: { language?: string } }
 async function probe(path: string, signal?: AbortSignal): Promise<Stream[]> {
   const result = await probeMediaMetadata(ffprobeExecutable(settings.get('ffmpegPath')), [
-    '-v', 'error', '-show_entries', 'stream=index,codec_type,codec_name,height,avg_frame_rate,r_frame_rate,color_transfer:stream_tags=language', '-of', 'json', path
+    '-v', 'error', '-show_entries', 'stream=index,codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,color_transfer:stream_tags=language', '-of', 'json', path
   ], { stdio: ['ignore','pipe','pipe'], env: process.env, detached: process.platform !== 'win32' }, signal)
   if (!result.ok) throw signal?.aborted ? new DOMException('Selection validation cancelled', 'AbortError') : new Error(result.error)
   const streams = (result.metadata as { streams?: Stream[] } | null)?.streams
@@ -27,7 +27,12 @@ export async function prepareSelectedOutput(inputPath: string, selection: Downlo
   if (selection.target === 'video') {
     if (!videos.some((s) => sourceVideoMatches(selection, videoFacts(s)))) {
       const requested = [selection.maxHeight === 'best' ? 'best height' : `height ≤ ${selection.maxHeight}p`, selection.videoCodec !== 'any' ? selection.videoCodec : '', selection.maxFps ? `FPS ≤ ${selection.maxFps}` : '', selection.dynamicRange !== 'any' ? selection.dynamicRange.toUpperCase() : ''].filter(Boolean).join(', ')
-      const observed = videos.map((stream) => { const facts = videoFacts(stream); return `${facts.height ?? 'unknown'}p / ${facts.codec ?? 'unknown codec'} / ${facts.fps ?? 'unknown'} FPS / ${facts.dynamicRange?.toUpperCase() ?? 'unknown HDR'}` }).join('; ') || 'no video streams'
+      const observed = videos.map((stream) => {
+        const facts = videoFacts(stream)
+        const effective = effectiveVideoHeight(facts)
+        const dims = facts.width && facts.height && facts.height !== effective ? ` (${facts.width}x${facts.height})` : ''
+        return `${effective ?? 'unknown'}p${dims} / ${facts.codec ?? 'unknown codec'} / ${facts.fps ?? 'unknown'} FPS / ${facts.dynamicRange?.toUpperCase() ?? 'unknown HDR'}`
+      }).join('; ') || 'no video streams'
       throw new Error(`Source selection not satisfied. Requested: ${requested}. Observed: ${observed}.`)
     }
   } else if (videos.length || !audios.length) throw new Error('The requested audio-only output contains no audio or still contains video')

@@ -29,6 +29,7 @@ interface VirtualizedQueueProps {
   onSelectPlaylist: (id: string, modifiers?: SelectionModifiers) => void
   playlistViewStates: PlaylistViewStateMap
   onPlaylistViewStateChange: (playlistId: string, state: PlaylistViewState) => void
+  onPlaylistDeleteDialogOpenChange?: (open: boolean) => void
   scrollToId?: string | null
   scrollNonce?: number
 }
@@ -41,6 +42,7 @@ export const VirtualizedQueue = memo(function VirtualizedQueue({
   onSelectPlaylist,
   playlistViewStates,
   onPlaylistViewStateChange,
+  onPlaylistDeleteDialogOpenChange,
   scrollToId,
   scrollNonce
 }: VirtualizedQueueProps) {
@@ -86,10 +88,13 @@ export const VirtualizedQueue = memo(function VirtualizedQueue({
 
   useEffect(() => {
     const observer = new ResizeObserver((entries) => {
+      const container = scrollRef.current
+      if (container && container.clientHeight === 0 && container.clientWidth === 0) return
       let changed = false
       for (const entry of entries) {
         const key = entry.target.getAttribute('data-queue-key')
         if (!key) continue
+        if (entry.contentRect.height <= 0 && entry.contentRect.width <= 0) continue
         const nextHeight = Math.max(1, Math.ceil(entry.contentRect.height))
         if (heightsRef.current.get(key) !== nextHeight) {
           heightsRef.current.set(key, nextHeight)
@@ -110,10 +115,11 @@ export const VirtualizedQueue = memo(function VirtualizedQueue({
     const node = scrollRef.current
     if (!node) return
     const observer = new ResizeObserver(([entry]) => {
-      if (entry) setViewportHeight(Math.max(1, Math.ceil(entry.contentRect.height)))
+      if (!entry || entry.contentRect.height <= 0) return
+      setViewportHeight(Math.max(1, Math.ceil(entry.contentRect.height)))
     })
     observer.observe(node)
-    setViewportHeight(Math.max(1, node.clientHeight))
+    if (node.clientHeight > 0) setViewportHeight(Math.max(1, node.clientHeight))
     return () => observer.disconnect()
   }, [])
 
@@ -196,6 +202,7 @@ export const VirtualizedQueue = memo(function VirtualizedQueue({
                 onSelectPlaylist={onSelectPlaylist}
                 viewState={resolvePlaylistViewState(item, playlistViewStates)}
                 onViewStateChange={onPlaylistViewStateChange}
+                onDeleteDialogOpenChange={onPlaylistDeleteDialogOpenChange}
               />
             ) : (
               <DownloadItem

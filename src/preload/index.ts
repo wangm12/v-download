@@ -51,6 +51,8 @@ const api = {
   openExternalUrl: (url: string) => ipcRenderer.invoke('open-external-url', url),
   fetchThumbnailDataUrl: (url: string, referer?: string) =>
     ipcRenderer.invoke('fetch-thumbnail-data-url', url, referer),
+  repairTaskThumbnail: (taskId: string) =>
+    ipcRenderer.invoke('repair-task-thumbnail', taskId),
   startDownload: (options: StartDownloadOptions) => ipcRenderer.invoke('start-download', options),
   cancelDownload: (id: string) => ipcRenderer.invoke('cancel-download', id),
   pauseDownload: (id: string) => ipcRenderer.invoke('pause-download', id),

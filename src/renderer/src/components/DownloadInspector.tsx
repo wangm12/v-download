@@ -17,6 +17,7 @@ import type { DownloadErrorCode } from '@v-download/shared'
 import { useDownloadActions } from '@/contexts/DownloadActionsContext'
 import { formatDuration, formatFileSize } from '@/utils/format'
 import { cn } from '@/lib/cn'
+import { isEditableTarget } from '@/utils/selection'
 import { ThumbnailImage } from './ThumbnailImage'
 import { StatusPill } from './ui'
 import { ActionMenu } from './ui/ActionMenu'
@@ -79,9 +80,9 @@ export function DownloadInspector({ download, downloadDir, onSyncBrowserCookies,
 
   useEffect(() => {
     if (!download) return
-    panelRef.current?.focus()
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose?.()
+      if (event.key !== 'Escape' || event.defaultPrevented || isEditableTarget(event.target)) return
+      onClose?.()
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
@@ -155,7 +156,7 @@ function InspectorDetailBody({
 
   useEffect(() => {
     setTranscodeState(null)
-    const unsubscribe = window.api.onTranscodeProgress((event) => {
+    const unsubscribe = window.api?.onTranscodeProgress?.((event) => {
       if (event.id !== id) return
       setTranscodeState({
         status: event.status,
@@ -167,11 +168,15 @@ function InspectorDetailBody({
   }, [id])
 
   const startTranscode = async () => {
-    if (isTranscoding || !file_path) return
+    if (isTranscoding || !file_path || !window.api?.transcodeDownload) return
     setTranscodeState({ status: 'started', percent: 0 })
-    const result = await window.api.transcodeDownload(id, transcodePreset)
-    if (result.error) {
-      setTranscodeState({ status: 'error', percent: 0, error: result.error })
+    try {
+      const result = await window.api.transcodeDownload(id, transcodePreset)
+      if (result.error) {
+        setTranscodeState({ status: 'error', percent: 0, error: result.error })
+      }
+    } catch (err) {
+      setTranscodeState({ status: 'error', percent: 0, error: err instanceof Error ? err.message : String(err) })
     }
   }
 
@@ -189,7 +194,7 @@ function InspectorDetailBody({
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-4">
-      <div className="aspect-video w-full shrink-0 overflow-hidden rounded-card bg-control"><ThumbnailImage src={thumbnail} referer={url || undefined} /></div>
+      <div className="aspect-video w-full shrink-0 overflow-hidden rounded-card bg-control"><ThumbnailImage src={thumbnail} referer={url || undefined} taskId={id} /></div>
       <div className="min-w-0"><h2 className="break-words text-sm font-semibold leading-snug">{title}</h2>{channel && <p className="mt-1 text-xs text-muted-foreground">{channel}</p>}<div className="mt-2"><InspectorStatusPill status={status} /></div></div>
       {download.planName && <p className="text-xs text-muted-foreground">{t('plans.title')} · {download.planId?.startsWith('builtin:') ? t(`plans.${download.planId.slice(8)}`) : download.planName}</p>}
       {download.selection && <p className="text-xs text-muted-foreground">{[download.selection.exact ? t('plans.exact') : t('plans.automatic'), download.selection.videoCodec !== 'any' ? download.selection.videoCodec.toUpperCase() : '', download.selection.maxFps ? `≤ ${download.selection.maxFps} fps` : ''].filter(Boolean).join(' · ')}</p>}

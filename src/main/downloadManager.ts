@@ -14,7 +14,16 @@ import * as ytdlp from './ytdlp'
 import * as ffmpegDownload from './ffmpegDownload'
 import { normalizeDownloadQuality } from './downloadQuality'
 import { downloadProgressPayload, type ProgressExtras } from './downloadProgress'
+import { delayWithAbort } from './httpClient'
 import { stopBrowserCookieProcesses } from './browserCookies'
+import {
+  cancelTaskThumbnailPersist,
+  isLocalThumbnailUrl,
+  localThumbnailExists,
+  persistTaskThumbnail,
+  pruneOrphanThumbnails,
+  saveThumbnailBufferToCache
+} from './thumbnailCache'
 import { worklog } from './worklog'
 import {
   getDouyinInfo,
@@ -724,11 +733,36 @@ const transcodeAbortControllers = new Map<string, AbortController>()
 const activeTranscodeRuns = new Map<string, Promise<void>>()
 const taskSpeedBytes = new Map<string, number>()
 const progressEmitLastAt = new Map<string, number>()
+const lastProgressDbWriteAt = new Map<string, { at: number; pct: number }>()
 const PROGRESS_EMIT_MIN_MS = 400
-let lastDockUpdateAt = 0
-const DOCK_UPDATE_MIN_MS = 1000
+const PROGRESS_DB_WRITE_MIN_MS = 1500
 let mainWindow: BrowserWindow | null = null
 let stoppingDownloads = false
+
+function persistProgressThrottled(id: string, progress: number): void {
+  const now = Date.now()
+  const prev = lastProgressDbWriteAt.get(id)
+  const shouldWrite =
+    !prev ||
+    progress >= 100 ||
+    Math.abs(progress - prev.pct) >= 2 ||
+    now - prev.at >= PROGRESS_DB_WRITE_MIN_MS
+  if (!shouldWrite) return
+  lastProgressDbWriteAt.set(id, { at: now, pct: progress })
+  db.updateDownload(id, { status: 'downloading', progress })
+}
+
+function cleanupTaskRuntimeState(id: string, opts: { keepAborted?: boolean } = {}): void {
+  progressEmitLastAt.delete(id)
+  lastProgressDbWriteAt.delete(id)
+  taskSpeedBytes.delete(id)
+  taskExtraMeta.delete(id)
+  thumbnailAbortControllers.delete(id)
+  if (!opts.keepAborted) {
+    abortedTaskIds.delete(id)
+    taskAbortControllers.delete(id)
+  }
+}
 
 function shouldPreserveYtdlpStaging(taskId: string): boolean {
   const record = db.getDownload(taskId)
@@ -809,6 +843,14 @@ function writeTaskNote(
   }
 }
 
+function worklogHost(url: string): string {
+  try {
+    return new URL(url).hostname
+  } catch {
+    return ''
+  }
+}
+
 function setTaskError(task: DownloadTask, cause: unknown, code?: DownloadErrorCode): void {
   task.status = 'error'
   const message = cause instanceof Error ? cause.message : String(cause)
@@ -816,6 +858,16 @@ function setTaskError(task: DownloadTask, cause: unknown, code?: DownloadErrorCo
   task.errorCode = code ?? classifyDownloadError(cause, ytdlp.isValidYouTubeUrl(task.url))
   task.updatedAt = new Date().toISOString()
   db.updateDownload(task.id, { status: 'error', error: task.error, error_code: task.errorCode, progress: task.progress })
+  const host = worklogHost(task.url)
+  worklog('task_failed', {
+    id: task.id,
+    ...(host ? { host } : {}),
+    format: task.format,
+    quality: task.quality,
+    mediaType: (task.metadata?.mediaType as string | undefined) ?? '',
+    errorCode: task.errorCode,
+    error: task.error.slice(0, 500)
+  })
 }
 
 function emitToRenderer(channel: string, data: unknown): void {
@@ -858,6 +910,9 @@ function stripOutputOwnershipMetadata(metadata: Record<string, unknown>): Record
 function stripUntrustedTaskMetadata(metadata: Record<string, unknown>): Record<string, unknown> {
   const clean = stripOutputOwnershipMetadata(metadata)
   delete clean.remoteResolvedPlaylist
+  delete clean.remoteOutputDir
+  delete clean.remoteJobId
+  delete clean.outputDir
   return clean
 }
 
@@ -956,23 +1011,23 @@ function waitChildClose(proc: ChildProcess): Promise<{ code: number | null; sign
   })
 }
 
-function updateDockProgress(force = false): void {
+function updateDockProgress(): void {
   if (activeDownloads.size === 0) {
     dockProgress.reset()
     return
   }
-
-  const now = Date.now()
-  if (!force && now - lastDockUpdateAt < DOCK_UPDATE_MIN_MS) return
-  lastDockUpdateAt = now
 
   let totalSpeed = 0
   for (const [id] of activeDownloads) {
     totalSpeed += taskSpeedBytes.get(id) ?? 0
   }
 
-  const summary = db.getDownloadProgressSummary()
-  const avgProgress = summary.total > 0 ? summary.progress / summary.total : 0
+  const summary = db.getDownloadProgressSummary([...activeDownloads.keys()])
+  if (summary.running === 0) {
+    dockProgress.reset()
+    return
+  }
+  const avgProgress = summary.progress / summary.running
   dockProgress.updateProgress(avgProgress, totalSpeed, summary.active)
 }
 
@@ -995,6 +1050,10 @@ function emitProgress(task: DownloadTask, extras?: ProgressExtras, opts?: { forc
     progressEmitLastAt.set(task.id, now)
   } else {
     progressEmitLastAt.set(task.id, Date.now())
+  }
+  if (task.status === 'downloading' || stateChange) updateDockProgress()
+  if (task.status === 'complete' && (!task.thumbnail || !isLocalThumbnailUrl(task.thumbnail))) {
+    scheduleThumbnailPersistenceForTask(task)
   }
   emitToRenderer('download-progress', downloadProgressPayload(task, extras, opts?.force))
   for (const listener of downloadListeners) {
@@ -1042,9 +1101,8 @@ function reportDouyinDownloadProgress(
   task.progress = p
   task.status = 'downloading'
   task.updatedAt = new Date().toISOString()
-  db.updateDownload(task.id, { status: 'downloading', progress: p })
+  persistProgressThrottled(task.id, p)
   if (extras?.speed) taskSpeedBytes.set(task.id, parseSpeedToBytes(extras.speed))
-  updateDockProgress()
   emitProgress(task, extras)
 }
 
@@ -1207,6 +1265,69 @@ async function runDouyinDirectDownload(
   }
 }
 
+let orphanPruneTimer: ReturnType<typeof setTimeout> | null = null
+
+function scheduleOrphanThumbnailPrune(): void {
+  if (orphanPruneTimer) clearTimeout(orphanPruneTimer)
+  orphanPruneTimer = setTimeout(() => {
+    orphanPruneTimer = null
+    try {
+      void pruneOrphanThumbnails(db.getReferencedThumbnails())
+    } catch {
+      /* ignore if DB closed */
+    }
+  }, 1500)
+  orphanPruneTimer.unref?.()
+}
+
+function scheduleThumbnailPersistenceForTask(task: DownloadTask): void {
+  if (stoppingDownloads) return
+  if (isLocalThumbnailUrl(task.thumbnail) && localThumbnailExists(task.thumbnail)) return
+  if (!task.thumbnail?.trim() && !task.filePath) return
+  const meta = task.metadata as Record<string, unknown> | undefined
+  const referer = typeof meta?.referer === 'string' && meta.referer.trim() ? meta.referer.trim() : task.url
+  void persistTaskThumbnail({
+    taskId: task.id,
+    thumbnail: task.thumbnail,
+    referer,
+    filePath: task.filePath,
+    onUpdated: (cachedUrl) => {
+      if (stoppingDownloads) return
+      const current = db.getDownload(task.id)
+      if (!current || current.status === 'cancelled') return
+      db.updateDownload(task.id, { thumbnail: cachedUrl })
+      const updated = db.getDownload(task.id)
+      if (updated) emitThumbnailRefresh(taskFromRecord(updated))
+    }
+  })
+}
+
+export async function repairTaskThumbnail(id: string): Promise<string | null> {
+  if (stoppingDownloads) return null
+  const record = db.getDownload(id)
+  if (!record || record.status === 'cancelled') return null
+  const task = taskFromRecord(record)
+  if (isLocalThumbnailUrl(task.thumbnail) && localThumbnailExists(task.thumbnail)) {
+    return task.thumbnail
+  }
+  const meta = task.metadata as Record<string, unknown> | undefined
+  const referer = typeof meta?.referer === 'string' && meta.referer.trim() ? meta.referer.trim() : task.url
+  return persistTaskThumbnail({
+    taskId: task.id,
+    thumbnail: task.thumbnail,
+    referer,
+    filePath: task.filePath,
+    onUpdated: (cachedUrl) => {
+      if (stoppingDownloads) return
+      const current = db.getDownload(task.id)
+      if (!current || current.status === 'cancelled') return
+      db.updateDownload(task.id, { thumbnail: cachedUrl })
+      const updated = db.getDownload(task.id)
+      if (updated) emitThumbnailRefresh(taskFromRecord(updated))
+    }
+  })
+}
+
 function scheduleDirectMediaThumbnailIfNeeded(task: DownloadTask, options: AddTaskOptions): void {
   if (options.thumbnail && options.thumbnail.trim()) return
   if (!ffmpegDownload.shouldTryStreamThumbnail(options.mediaType, task.url, task.format)) return
@@ -1233,17 +1354,19 @@ function pumpThumbnailQueue(): void {
     let run!: Promise<void>
     run = (async () => {
       try {
-        const dataUrl = await ffmpegDownload.extractStreamThumbnailAsDataUrl({
+        const frameBuf = await ffmpegDownload.extractStreamThumbnailBuffer({
           url: job.task.url,
           mediaType: job.options.mediaType,
           referer: job.options.referer,
           customHeaders: job.options.customHeaders,
           signal: job.controller.signal
         })
-        if (!dataUrl || job.controller.signal.aborted) return
+        if (!frameBuf || job.controller.signal.aborted) return
+        const cachedUrl = await saveThumbnailBufferToCache(frameBuf, 'image/jpeg')
+        if (!cachedUrl || job.controller.signal.aborted) return
         const current = db.getDownload(id)
         if (!current || current.thumbnail?.trim() || current.status === 'cancelled') return
-        db.updateDownload(id, { thumbnail: dataUrl })
+        db.updateDownload(id, { thumbnail: cachedUrl })
         const updated = db.getDownload(id)
         if (updated) emitThumbnailRefresh(taskFromRecord(updated))
       } catch (e) {
@@ -1406,7 +1529,8 @@ function insertQueuedTask(options: AddTaskOptions, resolvedMultiOutput = false):
       format: task.format
     })
   }
-  scheduleDirectMediaThumbnailIfNeeded(task, options)
+  scheduleDirectMediaThumbnailIfNeeded(task, { ...options, url: task.url, title: task.title })
+  scheduleThumbnailPersistenceForTask(task)
   processQueue()
   return task
 }
@@ -1905,6 +2029,7 @@ export function markInfoResolveResolving(id: string): DownloadTask | null {
   if (!updated) return null
   const task = taskFromRecord(updated)
   emitProgress(task, {}, { force: true })
+  scheduleThumbnailPersistenceForTask(task)
   return task
 }
 
@@ -1928,6 +2053,7 @@ export function markInfoResolveReady(
   if (!updated) return null
   const task = taskFromRecord(updated)
   emitProgress(task, {}, { force: true })
+  scheduleThumbnailPersistenceForTask(task)
   return task
 }
 
@@ -1937,10 +2063,18 @@ export function failInfoResolveTask(id: string, message: string): DownloadTask |
   const error = sanitizeResolverError(message)
   const errorCode = classifyDownloadError(error, ytdlp.isValidYouTubeUrl(record.url))
   db.updateDownload(id, { status: 'error', error, error_code: errorCode })
+  const host = worklogHost(record.url)
+  worklog('info_resolve_failed', {
+    id,
+    ...(host ? { host } : {}),
+    errorCode,
+    error: error.slice(0, 500)
+  })
   const updated = db.getDownload(id)
   if (!updated) return null
   const task = taskFromRecord(updated)
   emitProgress(task, {}, { force: true })
+  scheduleThumbnailPersistenceForTask(task)
   return task
 }
 
@@ -1955,7 +2089,7 @@ export function promoteInfoResolveTask(id: string, options: PromoteInfoResolveOp
   options = prepared
   const metadata: Record<string, unknown> = {
     ...previous,
-    ...(options.metadata ?? {}),
+    ...(options.metadata ? stripUntrustedTaskMetadata(options.metadata) : {}),
     ...(options.mediaType ? { mediaType: options.mediaType } : {}),
     ...(options.referer ? { referer: options.referer } : {}),
     ...(options.customHeaders ? { customHeaders: options.customHeaders } : {}),
@@ -2002,6 +2136,8 @@ export function promoteInfoResolveTask(id: string, options: PromoteInfoResolveOp
   if (!updated) return null
   const task = taskFromRecord(updated)
   emitProgress(task, {}, { force: true })
+  scheduleDirectMediaThumbnailIfNeeded(task, { ...options, url: task.url, title: task.title })
+  scheduleThumbnailPersistenceForTask(task)
   processQueue()
   return task
 }
@@ -2156,6 +2292,7 @@ export function addTasksBulk(optionsList: AddTaskOptions[]): {
 
   for (let i = 0; i < tasks.length; i++) {
     scheduleDirectMediaThumbnailIfNeeded(tasks[i]!, acceptedOptions[i]!)
+    scheduleThumbnailPersistenceForTask(tasks[i]!)
   }
 
   const requeued = staleComplete.map((record) => requeueMissingOutput(record))
@@ -2195,10 +2332,8 @@ async function runTask(task: DownloadTask): Promise<void> {
   const releaseSlot = (): void => {
     activeDownloads.delete(task.id)
     releaseOutputReservations(task.id)
-    taskSpeedBytes.delete(task.id)
-    progressEmitLastAt.delete(task.id)
-    disposeTaskAbortController(task.id)
-    updateDockProgress(true)
+    cleanupTaskRuntimeState(task.id, { keepAborted: true })
+    updateDockProgress()
   }
 
   const stopIfAborted = (): boolean => {
@@ -2213,7 +2348,11 @@ async function runTask(task: DownloadTask): Promise<void> {
     const delaySec = settings.get('sleepInterval')
     // Profile picks use aweme/detail API (fast); keep a short stagger only when sleepInterval is unset.
     const pauseMs = delaySec > 0 ? delaySec * 1000 : 250
-    await new Promise((r) => setTimeout(r, pauseMs))
+    try {
+      await delayWithAbort(pauseMs, taskSignal)
+    } catch {
+      /* aborted */
+    }
     if (stopIfAborted()) return
   }
 
@@ -2227,6 +2366,8 @@ async function runTask(task: DownloadTask): Promise<void> {
   const remoteOutputDir = typeof taskMeta?.remoteOutputDir === 'string' ? taskMeta.remoteOutputDir.trim() : ''
   const outDir = resolveTaskOutputDir(task, remoteOutputDir)
   task.outputDir = outDir
+  await mkdir(outDir, { recursive: true })
+  if (stopIfAborted()) return
   const stagingRoot = stagingDirectoryForTask(outDir, task.id)
   const taskStagingDir = taskMeta?.recaptureRevision ? join(stagingRoot, `capture-${taskMeta.recaptureRevision}`) : stagingRoot
   persistTaskOutputRoot(task.id, outDir)
@@ -2304,8 +2445,7 @@ async function runTask(task: DownloadTask): Promise<void> {
           if (isTaskAborted(task.id)) return
           task.progress = pct
           task.updatedAt = new Date().toISOString()
-          db.updateDownload(task.id, { status: 'downloading', progress: pct })
-          updateDockProgress()
+          persistProgressThrottled(task.id, pct)
           emitProgress(task, {
             speed: '',
             eta: '',
@@ -2489,6 +2629,7 @@ async function runTask(task: DownloadTask): Promise<void> {
       if (!streamSelection.ok) {
         setTaskError(task, streamSelection.error)
         emitProgress(task)
+        await rm(taskStagingDir, { recursive: true, force: true }).catch(() => {})
         releaseSlot()
         processQueue()
         return
@@ -2506,6 +2647,9 @@ async function runTask(task: DownloadTask): Promise<void> {
       durationSec: task.duration,
       streamMaps, selection
     })
+    fdp.process.once('error', (err) => {
+      console.warn(`[runTask] ffmpeg process error id=${task.id.slice(0, 8)}:`, sanitizeResolverError(err.message))
+    })
     workerCancel = fdp.cancel
     activeDownloads.set(task.id, {
       cancel: fdp.cancel,
@@ -2518,10 +2662,9 @@ async function runTask(task: DownloadTask): Promise<void> {
       task.progress = pct
       task.status = 'downloading'
       task.updatedAt = new Date().toISOString()
-      db.updateDownload(task.id, { status: 'downloading', progress: pct })
+      persistProgressThrottled(task.id, pct)
 
       taskSpeedBytes.set(task.id, parseSpeedToBytes(progress.speed))
-      updateDockProgress()
 
       emitProgress(task, {
         speed: progress.speed,
@@ -2539,6 +2682,9 @@ async function runTask(task: DownloadTask): Promise<void> {
     }
     if (isTaskAborted(task.id)) {
       await unlink(stagedPartPath).catch(() => {})
+      if (!shouldPreserveYtdlpStaging(task.id)) {
+        await rm(taskStagingDir, { recursive: true, force: true }).catch(() => {})
+      }
       stopIfAborted()
       return
     }
@@ -2548,6 +2694,7 @@ async function runTask(task: DownloadTask): Promise<void> {
 
     if (isStale) {
       await unlink(stagedPartPath).catch(() => {})
+      await rm(taskStagingDir, { recursive: true, force: true }).catch(() => {})
       releaseSlot()
       processQueue()
       return
@@ -2696,7 +2843,7 @@ async function runTask(task: DownloadTask): Promise<void> {
         : stderrTail || (code !== 0 ? `ffmpeg exited with code ${code}` : 'ffmpeg produced no output file')
       setTaskError(task, failure)
       emitProgress(task)
-      await unlink(stagedPartPath).catch(() => {})
+      await rm(taskStagingDir, { recursive: true, force: true }).catch(() => {})
       releaseSlot()
       processQueue()
       return
@@ -2709,7 +2856,7 @@ async function runTask(task: DownloadTask): Promise<void> {
     } else {
       console.warn(`[runTask] ffmpeg failed (code=${code}); falling back to yt-dlp`)
     }
-    await unlink(stagedPartPath).catch(() => {})
+    await rm(taskStagingDir, { recursive: true, force: true }).catch(() => {})
   }
 
   const externalDl = settings.get('ytdlpExternalDownloader')
@@ -2727,7 +2874,6 @@ async function runTask(task: DownloadTask): Promise<void> {
     ? await ensurePoTokenProvider()
     : { status: 'unavailable' as const }
   if (stopIfAborted()) return
-  await mkdir(outDir, { recursive: true })
   const ytdlpStagingDir = taskStagingDir
   await mkdir(ytdlpStagingDir, { recursive: true })
   const ytdlpTempDir = join(ytdlpStagingDir, '.temp')
@@ -2802,10 +2948,9 @@ async function runTask(task: DownloadTask): Promise<void> {
       task.progress = pct
       task.status = 'downloading'
       task.updatedAt = new Date().toISOString()
-      db.updateDownload(task.id, { status: 'downloading', progress: pct })
+      persistProgressThrottled(task.id, pct)
 
       taskSpeedBytes.set(task.id, parseSpeedToBytes(progress.speed))
-      updateDockProgress()
 
       emitProgress(task, {
         speed: progress.speed,
@@ -3586,11 +3731,9 @@ function processQueue(): void {
           releaseOutputReservations(id)
           if (activeDownloads.has(id)) {
             activeDownloads.delete(id)
-            taskSpeedBytes.delete(id)
-            progressEmitLastAt.delete(id)
-            disposeTaskAbortController(id)
+            cleanupTaskRuntimeState(id, { keepAborted: true })
           }
-          updateDockProgress(true)
+          updateDockProgress()
           if (pendingRetryIds.delete(id) && !stoppingDownloads) {
             retryTask(id)
             return
@@ -3727,6 +3870,7 @@ export async function recaptureTask(id: string, input: CapturedMediaInput, expec
   clearTaskAborted(id)
   const task = taskFromRecord(db.getDownload(id)!)
   emitProgress(task, { phase: 'restarted' }, { force: true })
+  scheduleDirectMediaThumbnailIfNeeded(task, { url: task.url, title: task.title, format: task.format, mediaType: input.type, referer: input.referer, customHeaders: input.headers })
   processQueue()
 }
 
@@ -3745,8 +3889,10 @@ export async function deleteTask(id: string): Promise<void> {
     await rm(stagingDirectoryForTask(outputDirForRecord(latestRecord, extras), latestRecord.id), { recursive: true, force: true }).catch(() => {})
   }
   taskExtraMeta.delete(id)
+  cancelTaskThumbnailPersist(id)
   db.deleteDownload(id)
-  clearTaskAborted(id)
+  cleanupTaskRuntimeState(id)
+  scheduleOrphanThumbnailPrune()
 }
 
 type OutputDeleteCandidate = { path: string; identity: PersistedOutputIdentity; root?: string }
@@ -4038,8 +4184,10 @@ export async function deleteTaskWithFiles(id: string): Promise<void> {
   }
 
   taskExtraMeta.delete(id)
+  cancelTaskThumbnailPersist(id)
   db.deleteDownload(id)
-  clearTaskAborted(id)
+  cleanupTaskRuntimeState(id)
+  scheduleOrphanThumbnailPrune()
 }
 
 export async function deleteTasksWithFiles(ids: string[]): Promise<{ removed: number }> {
@@ -4054,6 +4202,7 @@ export async function deleteTasksWithFiles(ids: string[]): Promise<{ removed: nu
     cancelTask(id)
     pendingRetryIds.delete(id)
     transcodeAbortControllers.get(id)?.abort()
+    cancelTaskThumbnailPersist(id)
     taskExtraMeta.delete(id)
   }
 
@@ -4073,11 +4222,14 @@ export async function deleteTasksWithFiles(ids: string[]): Promise<{ removed: nu
     } catch (error) {
       failures.push(`${id}: ${error instanceof Error ? error.message : String(error)}`)
     } finally {
-      clearTaskAborted(id)
+      cleanupTaskRuntimeState(id)
     }
   }
 
-  if (removed > 0) emitToRenderer('download-progress', { bulkRemoved: removed })
+  if (removed > 0) {
+    scheduleOrphanThumbnailPrune()
+    emitToRenderer('download-progress', { bulkRemoved: removed })
+  }
   processQueue()
   if (failures.length > 0) {
     const detail = failures.slice(0, 3).join(' | ')
@@ -4290,6 +4442,35 @@ function outputDirForRecord(record: db.DownloadRecord, extras: Record<string, un
   })
 }
 
+export function hasActiveTranscodes(): boolean {
+  return transcodeJobs.size > 0
+}
+
+function removeStagingDirectoriesForRecords(records: db.DownloadRecord[]): void {
+  const dirs = new Set<string>()
+  for (const record of records) {
+    try {
+      const extras = metadataFromRecord(record)
+      dirs.add(stagingDirectoryForTask(outputDirForRecord(record, extras), record.id))
+    } catch {
+      /* ignore invalid record dir */
+    }
+  }
+  if (dirs.size === 0) return
+  void Promise.allSettled(
+    [...dirs].map(async (dir) => {
+      await rm(dir, { recursive: true, force: true }).catch(() => {})
+      const parent = dirname(dir)
+      if (basename(parent) === '.vdl-staging') {
+        const entries = await readdir(parent).catch(() => null)
+        if (entries && entries.length === 0) {
+          await rm(parent, { recursive: true, force: true }).catch(() => {})
+        }
+      }
+    })
+  )
+}
+
 /** Stop queue admission and wait until all active downloader processes finish cleanup. */
 export async function stopActiveDownloads(): Promise<void> {
   stoppingDownloads = true
@@ -4300,6 +4481,7 @@ export async function stopActiveDownloads(): Promise<void> {
   }
   for (const controller of transcodeAbortControllers.values()) controller.abort()
   for (const controller of thumbnailAbortControllers.values()) controller.abort()
+  thumbnailAbortControllers.clear()
   thumbnailQueue.length = 0
   pendingThumbnailTasks.clear()
   await stopBrowserCookieProcesses()
@@ -4311,14 +4493,23 @@ export async function stopActiveDownloads(): Promise<void> {
 }
 
 export function clearCompleted(): void {
-  for (const row of db.getDownloadsByStatus('complete')) thumbnailAbortControllers.get(row.id)?.abort()
+  const finished = db.getDownloadsByStatus('complete', 'error', 'cancelled', 'interrupted')
+  for (const row of finished) {
+    thumbnailAbortControllers.get(row.id)?.abort()
+    cancelTaskThumbnailPersist(row.id)
+    cleanupTaskRuntimeState(row.id)
+  }
   for (const controller of transcodeAbortControllers.values()) controller.abort()
   db.clearCompleted()
+  removeStagingDirectoriesForRecords(finished)
+  scheduleOrphanThumbnailPrune()
   emitToRenderer('download-progress', { cleared: true })
 }
 
 export function clearAll(): void {
+  const allRows = db.getDownloads()
   for (const controller of thumbnailAbortControllers.values()) controller.abort()
+  thumbnailAbortControllers.clear()
   thumbnailQueue.length = 0
   pendingThumbnailTasks.clear()
   for (const controller of transcodeAbortControllers.values()) controller.abort()
@@ -4330,9 +4521,19 @@ export function clearAll(): void {
   for (const id of [...activeDownloads.keys()]) {
     cancelTask(id)
   }
+  for (const row of allRows) {
+    cancelTaskThumbnailPersist(row.id)
+    cleanupTaskRuntimeState(row.id)
+  }
   abortedTaskIds.clear()
   taskAbortControllers.clear()
+  progressEmitLastAt.clear()
+  lastProgressDbWriteAt.clear()
+  taskExtraMeta.clear()
+  taskSpeedBytes.clear()
   db.clearAll()
+  removeStagingDirectoriesForRecords(allRows)
+  scheduleOrphanThumbnailPrune()
   emitToRenderer('download-progress', { cleared: true })
   processQueue()
 }

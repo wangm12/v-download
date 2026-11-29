@@ -7,7 +7,7 @@ import {
 } from '@/utils/selection'
 
 interface ShortcutHandlers {
-  onPaste: () => void
+  onPaste?: () => void
   onOpenPreferences?: () => void
   onFocusSearch?: () => void
   onRefresh?: () => void
@@ -29,7 +29,7 @@ export function useKeyboardShortcuts({
 }: ShortcutHandlers) {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'v') {
+      if (onPaste && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'v') {
         // Text controls own Cmd/Ctrl+V. Otherwise this app-level action
         // would steal a normal paste into the downloads search field.
         if (isEditableTarget(e.target)) return

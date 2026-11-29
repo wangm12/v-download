@@ -3,7 +3,7 @@ import { useState, useEffect, useCallback, useRef, type ReactNode } from 'react'
 import { Check, ChevronDown, Copy, Download, Folder, Globe, RefreshCw, Loader2, X, Puzzle } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { cn } from '@/lib/cn'
-import { visibleDialogControls } from '@/hooks/useDialogFocus'
+import { useDialogFocus } from '@/hooks/useDialogFocus'
 import { DialogShell } from './ui'
 import { Stepper } from './Stepper'
 import { HoverHintWrap } from './HoverHintWrap'
@@ -40,6 +40,7 @@ export interface PreferencesPanelProps {
   section: PrefSection
   themePreference: ThemePreference
   onThemePreference: (value: ThemePreference) => void
+  active?: boolean
 }
 
 function PrefSectionPane({
@@ -160,7 +161,7 @@ function SettingsDisclosure({
 const controlClass = 'v-input'
 const secondaryButtonClass = 'v-button-secondary'
 
-export function PreferencesPanel({ section, themePreference, onThemePreference }: PreferencesPanelProps) {
+export function PreferencesPanel({ section, themePreference, onThemePreference, active = true }: PreferencesPanelProps) {
   const { t } = useTranslation()
   const [mountedSections, setMountedSections] = useState<Set<PrefSection>>(() => new Set([section]))
   const [cookieSyncNote, setCookieSyncNote] = useState('')
@@ -246,7 +247,18 @@ export function PreferencesPanel({ section, themePreference, onThemePreference }
   const [bulkJobBusy, setBulkJobBusy] = useState(false)
   const [bulkJobNote, setBulkJobNote] = useState('')
   const [turboModalOpen, setTurboModalOpen] = useState(false)
-  const turboDialogRef = useRef<HTMLDivElement>(null)
+  const [turboBusy, setTurboBusy] = useState(false)
+  const mountedRef = useRef(true)
+  const timersRef = useRef<Set<number>>(new Set())
+
+  const scheduleTimer = useCallback((fn: () => void, ms: number) => {
+    const id = window.setTimeout(() => {
+      timersRef.current.delete(id)
+      if (mountedRef.current) fn()
+    }, ms)
+    timersRef.current.add(id)
+    return id
+  }, [])
   const [remoteTokenCopied, setRemoteTokenCopied] = useState(false)
   const [mcpConfigCopied, setMcpConfigCopied] = useState(false)
   const [skillCopied, setSkillCopied] = useState(false)
@@ -261,7 +273,7 @@ export function PreferencesPanel({ section, themePreference, onThemePreference }
   }>>([])
 
   useEffect(() => {
-    if (section !== 'mcp' || !settings.remoteApiEnabled) return
+    if (!active || section !== 'mcp' || !settings.remoteApiEnabled) return
     let cancelled = false
     let loading = false
     const pull = () => {
@@ -278,25 +290,7 @@ export function PreferencesPanel({ section, themePreference, onThemePreference }
       cancelled = true
       window.clearInterval(timer)
     }
-  }, [section, settings.remoteApiEnabled])
-
-  useEffect(() => {
-    if (!turboModalOpen) return
-    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
-    const dialog = turboDialogRef.current
-    if (!dialog) return
-    visibleDialogControls(dialog)[0]?.focus()
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); setTurboModalOpen(false); return }
-      if (event.key !== 'Tab') return
-      const controls = visibleDialogControls(dialog)
-      const first = controls[0], last = controls[controls.length - 1]
-      if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus() }
-      else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus() }
-    }
-    document.addEventListener('keydown', onKeyDown)
-    return () => { document.removeEventListener('keydown', onKeyDown); opener?.focus() }
-  }, [turboModalOpen])
+  }, [active, section, settings.remoteApiEnabled])
 
   const header = { title: t(`prefs.header.${section}Title`), subtitle: t(`prefs.header.${section}Subtitle`) }
 
@@ -365,7 +359,7 @@ export function PreferencesPanel({ section, themePreference, onThemePreference }
   }, [refreshSettingsFromMain])
 
   useEffect(() => {
-    if (section !== 'downloads') return
+    if (section !== 'advanced') return
     try {
       const v = sessionStorage.getItem(DOUYIN_BULK_URL_PREFILL_SESSION_KEY)
       if (v) {
@@ -376,7 +370,7 @@ export function PreferencesPanel({ section, themePreference, onThemePreference }
     } catch {
       /* ignore */
     }
-  }, [section])
+  }, [section, t])
 
   useEffect(() => {
     if (!window.api?.onCookiesSynced) return
@@ -392,15 +386,24 @@ export function PreferencesPanel({ section, themePreference, onThemePreference }
       }
       setCookieSyncBusy(false)
       setCookieSyncNote(t('banner.cookiesSavedDetail', { count: data.count }))
-      window.setTimeout(() => setCookieSyncNote(''), 6000)
+      scheduleTimer(() => setCookieSyncNote(''), 6000)
       void refreshSettingsFromMain()
     })
     return unsub
-  }, [refreshSettingsFromMain, t])
+  }, [refreshSettingsFromMain, scheduleTimer, t])
 
   useEffect(() => {
+    mountedRef.current = true
     return () => {
-      if (cookieSyncWaitTimerRef.current) window.clearTimeout(cookieSyncWaitTimerRef.current)
+      mountedRef.current = false
+      if (cookieSyncWaitTimerRef.current) {
+        window.clearTimeout(cookieSyncWaitTimerRef.current)
+        cookieSyncWaitTimerRef.current = null
+      }
+      for (const timerId of timersRef.current) {
+        window.clearTimeout(timerId)
+      }
+      timersRef.current.clear()
     }
   }, [])
 
@@ -521,17 +524,23 @@ export function PreferencesPanel({ section, themePreference, onThemePreference }
   )
 
   const confirmTurboMode = useCallback(async () => {
-    if (!window.api?.applyDownloadSpeedMode) return
-    const result = await window.api.applyDownloadSpeedMode('turbo', { acknowledgeTurboRisk: true })
-    if (!result.ok) {
-      setSettingsSaveError(result.error || t('prefs.settingsSaveFailed'))
+    if (!window.api?.applyDownloadSpeedMode || turboBusy) return
+    setTurboBusy(true)
+    try {
+      const result = await window.api.applyDownloadSpeedMode('turbo', { acknowledgeTurboRisk: true })
+      if (!mountedRef.current) return
+      if (!result.ok) {
+        setSettingsSaveError(result.error || t('prefs.settingsSaveFailed'))
+        await refreshSettingsFromMain()
+        return
+      }
+      setSettingsSaveError('')
+      setTurboModalOpen(false)
       await refreshSettingsFromMain()
-      return
+    } finally {
+      if (mountedRef.current) setTurboBusy(false)
     }
-    setSettingsSaveError('')
-    setTurboModalOpen(false)
-    await refreshSettingsFromMain()
-  }, [refreshSettingsFromMain, t])
+  }, [refreshSettingsFromMain, t, turboBusy])
 
   useEffect(() => {
     if (section !== 'browser' || !window.api?.getChromeExtensionPath) return
@@ -625,6 +634,7 @@ export function PreferencesPanel({ section, themePreference, onThemePreference }
 
     try {
       const res = await window.api.requestBrowserCookieSync()
+      if (!mountedRef.current || !awaitingCookiePushRef.current) return
       setCookieSyncNote(
         res.openedBrowser
           ? t('banner.waitingChromeOpened')
@@ -632,11 +642,13 @@ export function PreferencesPanel({ section, themePreference, onThemePreference }
       )
       cookieSyncWaitTimerRef.current = window.setTimeout(() => {
         cookieSyncWaitTimerRef.current = null
+        if (!mountedRef.current || !awaitingCookiePushRef.current) return
         awaitingCookiePushRef.current = false
         setCookieSyncBusy(false)
         setCookieSyncNote(t('prefs.chromeCookie.stillWaiting'))
       }, 125000)
     } catch (err) {
+      if (!mountedRef.current) return
       awaitingCookiePushRef.current = false
       setCookieSyncBusy(false)
       setCookieSyncNote(err instanceof Error ? err.message : String(err))
@@ -995,7 +1007,7 @@ export function PreferencesPanel({ section, themePreference, onThemePreference }
                     const folderErr = outputTemplateError(folderValue, 'folder')
                     if (folderErr) return t(folderErr.key, folderErr.vars)
                     return previewOutputPath({
-                      downloadDir: settings.downloadDir || '~/Downloads',
+                      downloadDir: settings.downloadDir,
                       filenameTemplate: filenameValue,
                       folderNameTemplate: folderValue,
                       archiveByAuthor
@@ -1272,6 +1284,7 @@ export function PreferencesPanel({ section, themePreference, onThemePreference }
                   <option value="bilibili">Bilibili</option>
                   <option value="xiaohongshu">Xiaohongshu</option>
                   <option value="x">X / Twitter</option>
+                  <option value="reddit">Reddit</option>
                 </select>
                 <button
                   type="button"
@@ -1573,7 +1586,7 @@ export function PreferencesPanel({ section, themePreference, onThemePreference }
                       }, null, 2)
                       void navigator.clipboard.writeText(text).then(() => {
                         setMcpConfigCopied(true)
-                        window.setTimeout(() => setMcpConfigCopied(false), 1500)
+                        scheduleTimer(() => setMcpConfigCopied(false), 1500)
                       })
                     }}
                   >
@@ -1602,7 +1615,7 @@ export function PreferencesPanel({ section, themePreference, onThemePreference }
                       if (!settings.remoteApiToken) return
                       void navigator.clipboard.writeText(settings.remoteApiToken).then(() => {
                         setRemoteTokenCopied(true)
-                        window.setTimeout(() => setRemoteTokenCopied(false), 1500)
+                        scheduleTimer(() => setRemoteTokenCopied(false), 1500)
                       })
                     }}
                   >
@@ -1689,7 +1702,7 @@ export function PreferencesPanel({ section, themePreference, onThemePreference }
                   onClick={() => {
                     void navigator.clipboard.writeText(AGENT_SKILL_MARKDOWN).then(() => {
                       setSkillCopied(true)
-                      window.setTimeout(() => setSkillCopied(false), 1500)
+                      scheduleTimer(() => setSkillCopied(false), 1500)
                     })
                   }}
                 >
@@ -1710,39 +1723,70 @@ export function PreferencesPanel({ section, themePreference, onThemePreference }
         </PrefSectionPane>
       </div>
 
-      {turboModalOpen ? (
-        <div
-          className="fixed inset-0 z-[200] flex items-center justify-center bg-black/55 p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="turbo-modal-title"
-        >
-          <DialogShell ref={turboDialogRef} tabIndex={-1} className="max-w-md space-y-3 p-5 outline-none">
-            <h2 id="turbo-modal-title" className="text-sm font-semibold text-foreground">
-              {t('prefs.speed.turboTitle')}
-            </h2>
-            <p className="text-xs text-muted-foreground leading-relaxed">
-              {t('prefs.speed.turboBody')}
-            </p>
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setTurboModalOpen(false)}
-                className="v-button-ghost"
-              >
-                {t('common.cancel')}
-              </button>
-              <button
-                type="button"
-                onClick={() => void confirmTurboMode()}
-                className="v-button-primary"
-              >
-                {t('prefs.speed.enableTurbo')}
-              </button>
-            </div>
-          </DialogShell>
-        </div>
+      {active && turboModalOpen ? (
+        <TurboWarningDialog
+          busy={turboBusy}
+          onClose={() => { if (!turboBusy) setTurboModalOpen(false) }}
+          onConfirm={() => void confirmTurboMode()}
+        />
       ) : null}
+    </div>
+  )
+}
+
+function TurboWarningDialog({
+  busy,
+  onClose,
+  onConfirm
+}: {
+  busy: boolean
+  onClose: () => void
+  onConfirm: () => void
+}) {
+  const { t } = useTranslation()
+  const dialogRef = useDialogFocus<HTMLDivElement>(onClose)
+
+  return (
+    <div
+      className="fixed inset-0 z-[200] flex items-center justify-center bg-black/55 p-4"
+      role="presentation"
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onClose()
+      }}
+    >
+      <DialogShell
+        ref={dialogRef}
+        tabIndex={-1}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="turbo-modal-title"
+        className="max-w-md space-y-3 p-5 outline-none"
+      >
+        <h2 id="turbo-modal-title" className="text-sm font-semibold text-foreground">
+          {t('prefs.speed.turboTitle')}
+        </h2>
+        <p className="text-xs text-muted-foreground leading-relaxed">
+          {t('prefs.speed.turboBody')}
+        </p>
+        <div className="flex justify-end gap-2 pt-2">
+          <button
+            type="button"
+            disabled={busy}
+            onClick={onClose}
+            className="v-button-ghost"
+          >
+            {t('common.cancel')}
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={onConfirm}
+            className="v-button-primary"
+          >
+            {t('prefs.speed.enableTurbo')}
+          </button>
+        </div>
+      </DialogShell>
     </div>
   )
 }

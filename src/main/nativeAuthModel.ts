@@ -1,4 +1,4 @@
-export type NativeAuthSite = 'youtube' | 'douyin' | 'tiktok' | 'bilibili' | 'xiaohongshu' | 'x'
+export type NativeAuthSite = 'youtube' | 'douyin' | 'tiktok' | 'bilibili' | 'xiaohongshu' | 'x' | 'reddit'
 
 const SITE_HOSTS: Record<NativeAuthSite, string[]> = {
   youtube: ['youtube.com', 'youtu.be'],
@@ -6,7 +6,8 @@ const SITE_HOSTS: Record<NativeAuthSite, string[]> = {
   tiktok: ['tiktok.com'],
   bilibili: ['bilibili.com', 'b23.tv'],
   xiaohongshu: ['xiaohongshu.com', 'xhslink.com', 'xhslink.cn'],
-  x: ['x.com', 'twitter.com']
+  x: ['x.com', 'twitter.com'],
+  reddit: ['reddit.com', 'redd.it']
 }
 
 export interface NativeCookie {
@@ -44,10 +45,12 @@ export function cookieDomainMatchesHost(domain: string, host: string): boolean {
 export function sanitizeNativeCookie(value: unknown): NativeCookie | null {
   if (!value || typeof value !== 'object') return null
   const raw = value as Record<string, unknown>
-  const name = typeof raw.name === 'string' ? raw.name : ''
-  const cookieValue = typeof raw.value === 'string' ? raw.value : ''
-  const domain = typeof raw.domain === 'string' ? raw.domain.trim() : ''
-  const path = typeof raw.path === 'string' && raw.path.startsWith('/') ? raw.path : '/'
+  const stripUnsafe = (input: string) => input.replace(/[\t\r\n\u0000-\u001f\u007f]/g, '')
+  const name = typeof raw.name === 'string' ? stripUnsafe(raw.name) : ''
+  const cookieValue = typeof raw.value === 'string' ? stripUnsafe(raw.value) : ''
+  const domain = typeof raw.domain === 'string' ? stripUnsafe(raw.domain).trim() : ''
+  const rawPath = typeof raw.path === 'string' ? stripUnsafe(raw.path) : '/'
+  const path = rawPath.startsWith('/') ? rawPath : '/'
   if (!name || !domain || !cookieValue) return null
   const expirationDate = Number(raw.expirationDate)
   return {

@@ -5,6 +5,7 @@ import { connect, isIP, type Socket } from 'node:net'
 import { delayWithAbort } from './httpClient'
 import { isAdaptiveMediaInput } from './mediaResolver'
 import { isRecoverableTransportFailure } from './downloadError'
+import { isPrivateOrReservedIp } from './securityValidation'
 
 type Address = { address: string; family: number }
 type Lease = { proxyUrl: string; close: () => Promise<void> }
@@ -52,7 +53,11 @@ export async function openPinnedDownloadRoute(original: URL, address: Address): 
       clearTimeout(connectTimer)
       const headers: OutgoingHttpHeaders = { ...req.headers, host: original.host, connection: 'close' }
       delete headers['proxy-authorization']; delete headers['proxy-connection']
-      upstream.write(`${req.method} ${target.pathname}${target.search} HTTP/1.1\r\n${Object.entries(headers).map(([key, value]) => `${key}: ${Array.isArray(value) ? value.join(', ') : value}`).join('\r\n')}\r\n\r\n`)
+      const safeHeaderLine = (key: string, value: OutgoingHttpHeaders[string]): string => {
+        const raw = Array.isArray(value) ? value.join(', ') : String(value ?? '')
+        return `${key}: ${raw.replace(/[\r\n\0]/g, '')}`
+      }
+      upstream.write(`${req.method} ${target.pathname}${target.search} HTTP/1.1\r\n${Object.entries(headers).map(([key, value]) => safeHeaderLine(key, value)).join('\r\n')}\r\n\r\n`)
       // Node's response serializer must not wrap the original HTTP response.
       upstream.pipe(req.socket)
     })
@@ -141,7 +146,7 @@ export class ProgressiveRecovery {
           void lookup(this.original.hostname).then(resolve, reject).finally(() => signal.removeEventListener('abort', aborted))
           if (signal.aborted) aborted()
         })
-        this.addresses = this.addresses.filter((item, index, all) => isIP(item.address) === item.family && all.findIndex((other) => other.address === item.address) === index).slice(0, 3)
+        this.addresses = this.addresses.filter((item, index, all) => isIP(item.address) === item.family && !isPrivateOrReservedIp(item.address) && all.findIndex((other) => other.address === item.address) === index).slice(0, 3)
       }
       address = this.addresses[this.attempt]
       if (!address) return null

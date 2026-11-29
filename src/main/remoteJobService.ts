@@ -1,10 +1,12 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { mkdir, rename, rm, writeFile } from 'node:fs/promises'
 import { basename, dirname } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import * as downloadManager from './downloadManager'
 import * as settings from './settings'
 import * as db from './database'
 import { listPlaylistEntries } from './playlistList'
+import { assertSafeRemoteUrl } from './securityValidation'
 import {
   JOB_ID_PATTERN,
   MAX_ATTEMPTS,
@@ -32,7 +34,7 @@ import {
 import type { RemoteJobBackend } from './remoteApiHandler'
 import { resolveVideoInfo } from './videoInfoResolver'
 import { isResolvePlaylist, taskOptionsFromResolveData } from './remoteResolveTask'
-import { worklogError } from './worklog'
+import { worklog, worklogError } from './worklog'
 
 export const MAX_COLLECTION_ITEMS = 50
 export type { StoredRemoteJob }
@@ -42,13 +44,57 @@ let cache: Record<string, StoredRemoteJob> | null = null
 let taskJobIndex: Map<string, string> | null = null
 let storeSaveTimer: ReturnType<typeof setTimeout> | null = null
 let listenerAttached = false
+let stoppingRemoteJobs = false
 const STORE_PROGRESS_SAVE_DELAY_MS = 1200
+const MAX_FINISHED_REMOTE_JOBS = 200
+const FINISHED_REMOTE_JOB_TTL_MS = 7 * 24 * 60 * 60 * 1000
+const MAX_CONCURRENT_REMOTE_ENQUEUES = 2
+const activeEnqueueControllers = new Map<string, AbortController>()
+const activeEnqueueRuns = new Set<Promise<void>>()
+const enqueueQueue: string[] = []
+let activeEnqueues = 0
+
+function isTerminalStoredJob(job: StoredRemoteJob): boolean {
+  if (job.cancelled || job.error) return true
+  if (job.downloadTaskIds.length === 0) return false
+  const statuses = job.downloadTaskIds.map((id) => job.lastTaskStatus[id])
+  return statuses.every((s) => s === 'complete' || s === 'error' || s === 'cancelled')
+}
+
+function pruneRemoteJobStore(): void {
+  const store = loadStore()
+  const now = Date.now()
+  const finished = Object.values(store)
+    .filter((job) => !activeEnqueueControllers.has(job.id) && isTerminalStoredJob(job))
+    .sort((a, b) => Date.parse(b.updatedAt || b.createdAt) - Date.parse(a.updatedAt || a.createdAt))
+
+  const toDelete: StoredRemoteJob[] = []
+  finished.forEach((job, index) => {
+    const updatedMs = Date.parse(job.updatedAt || job.createdAt)
+    const expired = Number.isFinite(updatedMs) && now - updatedMs > FINISHED_REMOTE_JOB_TTL_MS
+    if (index >= MAX_FINISHED_REMOTE_JOBS || expired) {
+      toDelete.push(job)
+    }
+  })
+  if (toDelete.length === 0) return
+  const indexMap = taskJobIndex
+  for (const job of toDelete) {
+    delete store[job.id]
+    if (indexMap) {
+      for (const taskId of job.downloadTaskIds) indexMap.delete(taskId)
+    }
+    if (job.outputDir) {
+      void rm(job.outputDir, { recursive: true, force: true }).catch(() => undefined)
+    }
+  }
+}
 
 export function configureRemoteJobStore(path: string): void {
   if (storeSaveTimer || (cache && storePath && path !== storePath)) flushRemoteJobStore()
   storePath = path
   cache = null
   taskJobIndex = null
+  if (path) pruneRemoteJobStore()
 }
 
 function getStorePath(): string {
@@ -76,7 +122,9 @@ function getTaskJobIndex(): Map<string, string> {
   return taskJobIndex
 }
 
-function saveStore(): void {
+let asyncWriteChain: Promise<void> = Promise.resolve()
+
+function saveStoreSync(): void {
   const path = getStorePath()
   mkdirSync(dirname(path), { recursive: true })
   const temp = `${path}.tmp`
@@ -86,6 +134,22 @@ function saveStore(): void {
   chmodSync(path, 0o600)
 }
 
+function saveStoreAsync(): void {
+  if (!storePath) return
+  const path = getStorePath()
+  const payload = JSON.stringify(cache ?? {}, null, 2)
+  asyncWriteChain = asyncWriteChain
+    .then(async () => {
+      await mkdir(dirname(path), { recursive: true })
+      const temp = `${path}.tmp`
+      await writeFile(temp, payload, { encoding: 'utf-8', mode: 0o600 })
+      await rename(temp, path)
+    })
+    .catch((error) => {
+      worklogError('remote_job_store_save_failed', error)
+    })
+}
+
 function scheduleStoreSave(): void {
   if (storeSaveTimer) return
   const scheduledPath = storePath
@@ -93,12 +157,7 @@ function scheduleStoreSave(): void {
   storeSaveTimer = setTimeout(() => {
     storeSaveTimer = null
     if (storePath !== scheduledPath || cache !== scheduledCache) return
-    try {
-      saveStore()
-    } catch (error) {
-      worklogError('remote_job_store_save_failed', error)
-      console.error('Failed to persist remote job progress:', error)
-    }
+    saveStoreAsync()
   }, STORE_PROGRESS_SAVE_DELAY_MS)
   storeSaveTimer.unref?.()
 }
@@ -107,7 +166,19 @@ function scheduleStoreSave(): void {
 export function flushRemoteJobStore(): void {
   if (storeSaveTimer) clearTimeout(storeSaveTimer)
   storeSaveTimer = null
-  if (cache) saveStore()
+  if (cache && storePath) saveStoreSync()
+}
+
+function putJob(job: StoredRemoteJob, persistence: 'immediate' | 'deferred' = 'deferred'): void {
+  loadStore()[job.id] = job
+  if (taskJobIndex) {
+    for (const taskId of job.downloadTaskIds) taskJobIndex.set(taskId, job.id)
+  }
+  if (persistence === 'immediate') {
+    scheduleStoreSave()
+  } else {
+    scheduleStoreSave()
+  }
 }
 
 function nowIso(): string {
@@ -120,19 +191,6 @@ function newJobId(): string {
     id = randomBytes(8).toString('hex')
   }
   return id
-}
-
-function putJob(job: StoredRemoteJob, persistence: 'immediate' | 'deferred' = 'immediate'): void {
-  loadStore()[job.id] = job
-  if (taskJobIndex) {
-    for (const taskId of job.downloadTaskIds) taskJobIndex.set(taskId, job.id)
-  }
-  if (persistence === 'deferred') scheduleStoreSave()
-  else {
-    if (storeSaveTimer) clearTimeout(storeSaveTimer)
-    storeSaveTimer = null
-    saveStore()
-  }
 }
 
 function readJob(id: string): StoredRemoteJob | null {
@@ -176,9 +234,73 @@ function artifactsFromOwnedPaths(paths: string[]): Artifact[] {
     .map(({ name, sizeBytes }) => ({ name, sizeBytes }))
 }
 
-async function enqueueJob(jobId: string): Promise<void> {
+function worklogHost(url: string): string {
+  try {
+    return new URL(url).hostname
+  } catch {
+    return ''
+  }
+}
+
+function failRemoteJob(
+  job: StoredRemoteJob,
+  error: JobError,
+  stage: 'resolve' | 'enqueue' | 'download',
+  extra?: Record<string, unknown>,
+): void {
+  job.error = error
+  job.updatedAt = nowIso()
+  putJob(job)
+  const host = worklogHost(job.url)
+  worklog('remote_job_failed', {
+    jobId: job.id,
+    ...(host ? { host } : {}),
+    stage,
+    code: error.code,
+    error: error.message.slice(0, 500),
+    ...(extra ?? {}),
+  })
+}
+
+function pumpRemoteEnqueueQueue(): void {
+  while (!stoppingRemoteJobs && activeEnqueues < MAX_CONCURRENT_REMOTE_ENQUEUES && enqueueQueue.length > 0) {
+    const jobId = enqueueQueue.shift()!
+    const job = readJob(jobId)
+    if (!canContinueRemoteJob(job)) continue
+    activeEnqueues += 1
+    const controller = new AbortController()
+    activeEnqueueControllers.set(jobId, controller)
+    let run!: Promise<void>
+    run = enqueueJob(jobId, controller.signal).finally(() => {
+      activeEnqueues -= 1
+      if (activeEnqueueControllers.get(jobId) === controller) activeEnqueueControllers.delete(jobId)
+      activeEnqueueRuns.delete(run)
+      pumpRemoteEnqueueQueue()
+    })
+    activeEnqueueRuns.add(run)
+  }
+}
+
+export async function stopRemoteJobService(): Promise<void> {
+  stoppingRemoteJobs = true
+  enqueueQueue.length = 0
+  for (const controller of activeEnqueueControllers.values()) controller.abort()
+  await Promise.allSettled([...activeEnqueueRuns])
+  flushRemoteJobStore()
+}
+
+async function enqueueJob(jobId: string, signal?: AbortSignal): Promise<void> {
   const job = readJob(jobId)
-  if (!canContinueRemoteJob(job)) return
+  if (!canContinueRemoteJob(job) || signal?.aborted || stoppingRemoteJobs) return
+
+  const safe = await assertSafeRemoteUrl(job.url)
+  if (!safe) {
+    const latest = readJob(jobId)
+    if (latest && canContinueRemoteJob(latest)) {
+      failRemoteJob(latest, { code: 'invalid_url', message: 'Blocked private or unsafe remote URL' }, 'enqueue')
+    }
+    return
+  }
 
   const quality = settings.get('defaultVideoQuality')
   const input = classifyInputUrl(job.url)
@@ -187,23 +309,19 @@ async function enqueueJob(jobId: string): Promise<void> {
       if (settings.get('youtubePlaylistMode') === 'fanout') {
         const listed = await listPlaylistEntries(job.url, settings.getCookiesPath() || undefined, settings.get('ytdlpPath') || undefined)
         const latest = readJob(jobId)
-        if (!canContinueRemoteJob(latest)) return
+        if (!canContinueRemoteJob(latest) || signal?.aborted || stoppingRemoteJobs) return
         if (listed.items.length === 0) {
-          latest.error = emptyPlaylistError()
-          latest.updatedAt = nowIso()
-          putJob(latest)
+          failRemoteJob(latest, emptyPlaylistError(), 'enqueue')
           return
         }
         if (listed.items.length > MAX_COLLECTION_ITEMS) {
-          latest.error = collectionTooLarge(listed.items.length, MAX_COLLECTION_ITEMS)
-          latest.updatedAt = nowIso()
-          putJob(latest)
+          failRemoteJob(latest, collectionTooLarge(listed.items.length, MAX_COLLECTION_ITEMS), 'enqueue')
           return
         }
         const ids: string[] = []
         for (const [index, item] of listed.items.entries()) {
           const current = readJob(jobId)
-          if (!canContinueRemoteJob(current)) {
+          if (!canContinueRemoteJob(current) || signal?.aborted || stoppingRemoteJobs) {
             for (const id of ids) downloadManager.cancelTask(id)
             return
           }
@@ -230,7 +348,7 @@ async function enqueueJob(jobId: string): Promise<void> {
       }
 
       const current = readJob(jobId)
-      if (!canContinueRemoteJob(current)) return
+      if (!canContinueRemoteJob(current) || signal?.aborted || stoppingRemoteJobs) return
       const task = downloadManager.addTask({
         url: current.url,
         title: current.title || 'Playlist',
@@ -247,20 +365,20 @@ async function enqueueJob(jobId: string): Promise<void> {
     }
 
     const current = readJob(jobId)
-    if (!canContinueRemoteJob(current)) return
-    const resolved = await resolveVideoInfo(current.url)
+    if (!canContinueRemoteJob(current) || signal?.aborted || stoppingRemoteJobs) return
+    const resolved = await resolveVideoInfo(current.url, signal)
     const latest = readJob(jobId)
-    if (!canContinueRemoteJob(latest)) return
+    if (!canContinueRemoteJob(latest) || signal?.aborted || stoppingRemoteJobs) return
     if (resolved.error) {
-      latest.error = classifyFailureMessage(resolved.error)
-      latest.updatedAt = nowIso()
-      putJob(latest)
+      failRemoteJob(latest, classifyFailureMessage(resolved.error), 'resolve')
       return
     }
     if (resolved.data && typeof resolved.data === 'object' && (resolved.data as { _type?: unknown })._type === 'douyin_profile') {
-      latest.error = { code: 'invalid_request', message: 'This Douyin link is a creator profile. Open it in V-Download and use the profile post picker for bulk downloads.' }
-      latest.updatedAt = nowIso()
-      putJob(latest)
+      failRemoteJob(
+        latest,
+        { code: 'invalid_request', message: 'This Douyin link is a creator profile. Open it in V-Download and use the profile post picker for bulk downloads.' },
+        'resolve',
+      )
       return
     }
     if (isResolvePlaylist(resolved.data)) {
@@ -287,9 +405,7 @@ async function enqueueJob(jobId: string): Promise<void> {
     }
     const fields = taskOptionsFromResolveData(resolved.data, latest.url)
     if (fields.metadata.noteOnly === true && latest.includeNote !== true) {
-      latest.error = { code: 'no_media', message: 'This post has no video or images to download' }
-      latest.updatedAt = nowIso()
-      putJob(latest)
+      failRemoteJob(latest, { code: 'no_media', message: 'This post has no video or images to download' }, 'resolve')
       return
     }
     const task = downloadManager.addTask({
@@ -307,11 +423,10 @@ async function enqueueJob(jobId: string): Promise<void> {
     latest.updatedAt = nowIso()
     putJob(latest)
   } catch (err) {
+    if (signal?.aborted || stoppingRemoteJobs) return
     const latest = readJob(jobId)
     if (!latest || latest.cancelled) return
-    latest.error = classifyFailureMessage(err instanceof Error ? err.message : String(err))
-    latest.updatedAt = nowIso()
-    putJob(latest)
+    failRemoteJob(latest, classifyFailureMessage(err instanceof Error ? err.message : String(err)), 'enqueue')
   }
 }
 
@@ -334,10 +449,10 @@ function onDownloadTask(task: { id: string; status: string; error?: string | nul
       downloadManager.retryTask(task.id)
       return
     }
-    job.error = job.downloadTaskIds.length > 1
+    const error = job.downloadTaskIds.length > 1
       ? { code: 'collection_item_failed', message: classified.message, details: { id: task.id, attempts: nextAttempt } }
       : classified
-    putJob(job)
+    failRemoteJob(job, error, 'download', { taskId: task.id, attempts: nextAttempt })
     if (job.downloadTaskIds.length > 1) {
       for (const siblingId of siblingTaskIds(job.downloadTaskIds, task.id)) {
         downloadManager.cancelTask(siblingId)
@@ -378,7 +493,11 @@ export function createRemoteJob(
     ...(options?.includeNote === true ? { includeNote: true } : {}),
   }
   putJob(job)
-  void enqueueJob(job.id)
+  pruneRemoteJobStore()
+  if (!stoppingRemoteJobs) {
+    enqueueQueue.push(job.id)
+    pumpRemoteEnqueueQueue()
+  }
   return { id, status: 'queued', url }
 }
 
@@ -417,8 +536,14 @@ export function cancelRemoteJob(id: string): 'ok' | 'not_found' | 'not_cancellab
   job.cancelled = true
   job.updatedAt = nowIso()
   putJob(job)
+  const qIdx = enqueueQueue.indexOf(id)
+  if (qIdx >= 0) enqueueQueue.splice(qIdx, 1)
+  activeEnqueueControllers.get(id)?.abort()
   for (const taskId of job.downloadTaskIds) {
     downloadManager.cancelTask(taskId)
+  }
+  if (job.outputDir) {
+    void rm(job.outputDir, { recursive: true, force: true }).catch(() => undefined)
   }
   return 'ok'
 }

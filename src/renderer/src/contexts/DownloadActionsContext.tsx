@@ -1,4 +1,4 @@
-import { createContext, useContext, useCallback, useState, type ReactNode } from 'react'
+import { createContext, useContext, useCallback, useMemo, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { Download, DownloadActions } from '@/types'
 
@@ -56,10 +56,39 @@ export function DownloadActionsProvider({ children, refreshDownloads, removeDown
     }
   }, [refreshDownloads, reportDeleteError, t])
 
+  const pauseMany = useCallback(async (ids: string[]) => {
+    const uniqueIds = [...new Set(ids.filter(Boolean))]
+    if (!window.api || uniqueIds.length === 0) return
+    setDeleteError('')
+    try {
+      const results = await Promise.allSettled(
+        uniqueIds.map((id) => window.api.pauseDownload(id))
+      )
+      const anyFailed = results.some(
+        (res) => res.status === 'rejected' || !res.value?.paused
+      )
+      if (anyFailed) setDeleteError(t('ui.pauseFailed'))
+    } catch (error) {
+      reportDeleteError(error)
+    } finally {
+      await refreshDownloads()
+    }
+  }, [refreshDownloads, reportDeleteError, t])
+
   const retry = useCallback(async (id: string) => {
     if (window.api) {
       await window.api.retryDownload(id)
       refreshDownloads()
+    }
+  }, [refreshDownloads])
+
+  const retryMany = useCallback(async (ids: string[]) => {
+    const uniqueIds = [...new Set(ids.filter(Boolean))]
+    if (!window.api || uniqueIds.length === 0) return
+    try {
+      await Promise.allSettled(uniqueIds.map((id) => window.api.retryDownload(id)))
+    } finally {
+      await refreshDownloads()
     }
   }, [refreshDownloads])
 
@@ -122,7 +151,23 @@ export function DownloadActionsProvider({ children, refreshDownloads, removeDown
     window.api?.openFile(path)
   }, [])
 
-  const actions: DownloadActions = { cancel, pause, retry, remove, removeWithFiles, removeMany, removeManyWithFiles, openFolder, openFile, downloadAgain }
+  const actions = useMemo<DownloadActions>(
+    () => ({
+      cancel,
+      pause,
+      pauseMany,
+      retry,
+      retryMany,
+      remove,
+      removeWithFiles,
+      removeMany,
+      removeManyWithFiles,
+      openFolder,
+      openFile,
+      downloadAgain
+    }),
+    [cancel, pause, pauseMany, retry, retryMany, remove, removeWithFiles, removeMany, removeManyWithFiles, openFolder, openFile, downloadAgain]
+  )
 
   return (
     <DownloadActionsContext.Provider value={actions}>

@@ -1,7 +1,9 @@
 import { classifyDownloadError } from './downloadError'
-import { existsSync, readdirSync, statSync } from 'node:fs'
+import { existsSync, lstatSync, readdirSync } from 'node:fs'
 import { createHash } from 'node:crypto'
+import { isIP } from 'node:net'
 import { basename, extname, join, relative, resolve, sep } from 'node:path'
+import { isPrivateOrReservedIp } from './securityValidation'
 
 export const JOB_ID_PATTERN = /^[A-Za-z0-9_-]{8,32}$/
 export const MAX_ATTEMPTS = 3
@@ -129,6 +131,22 @@ export function parseJobUrl(input: unknown): { ok: true; url: string } | { ok: f
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       return { ok: false, error: { code: 'invalid_url', message: 'url must be http or https' } }
     }
+    if (parsed.username || parsed.password) {
+      return { ok: false, error: { code: 'invalid_url', message: 'embedded credentials are not allowed' } }
+    }
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+    if (
+      !host ||
+      host === 'localhost' ||
+      host === 'localhost.localdomain' ||
+      host === 'ip6-localhost' ||
+      host.endsWith('.localhost') ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      (isIP(host) !== 0 && isPrivateOrReservedIp(host))
+    ) {
+      return { ok: false, error: { code: 'invalid_url', message: 'private or local hostnames are not allowed' } }
+    }
     return { ok: true, url: parsed.toString() }
   } catch {
     return { ok: false, error: { code: 'invalid_url', message: 'url is not a valid URL' } }
@@ -205,12 +223,14 @@ function walkFiles(root: string): Array<{ name: string; path: string; sizeBytes:
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       if (isIgnoredArtifactName(entry.name)) continue
       const full = join(dir, entry.name)
+      if (entry.isSymbolicLink()) continue
       if (entry.isDirectory()) {
         walk(full)
         continue
       }
       if (!entry.isFile()) continue
-      const st = statSync(full)
+      const st = lstatSync(full)
+      if (st.isSymbolicLink() || !st.isFile()) continue
       out.push({ name: entry.name, path: full, sizeBytes: st.size })
     }
   }
@@ -219,13 +239,17 @@ function walkFiles(root: string): Array<{ name: string; path: string; sizeBytes:
 }
 
 export function listJobArtifacts(jobDir: string): Artifact[] {
-  if (!existsSync(jobDir) || !statSync(jobDir).isDirectory()) return []
+  if (!existsSync(jobDir)) return []
+  const st = lstatSync(jobDir)
+  if (st.isSymbolicLink() || !st.isDirectory()) return []
   return walkFiles(jobDir).map(({ name, sizeBytes }) => ({ name, sizeBytes }))
 }
 
 /** Enumerate job artifacts with the internal source path needed for exact addressing. */
 export function listJobArtifactFiles(jobDir: string): JobArtifactFile[] {
-  if (!existsSync(jobDir) || !statSync(jobDir).isDirectory()) return []
+  if (!existsSync(jobDir)) return []
+  const st = lstatSync(jobDir)
+  if (st.isSymbolicLink() || !st.isDirectory()) return []
   const root = resolve(jobDir)
   return walkFiles(root).map(({ name, path, sizeBytes }) => ({
     name,
@@ -242,7 +266,8 @@ export function listOwnedJobArtifactFiles(ownedPaths: string[]): JobArtifactFile
   for (const rawPath of ownedPaths) {
     if (!rawPath || !existsSync(rawPath)) continue
     const path = resolve(rawPath)
-    const st = statSync(path)
+    const st = lstatSync(path)
+    if (st.isSymbolicLink()) continue
     if (st.isFile()) {
       const name = basename(path)
       if (isIgnoredArtifactName(name) || seen.has(path)) continue

@@ -1,4 +1,5 @@
 import { mkdirSync } from 'fs'
+import { rm, unlink } from 'fs/promises'
 import { dirname, join, resolve } from 'path'
 import { sanitizeDownloadBasename } from './sanitizeDownloadBasename'
 import {
@@ -27,6 +28,7 @@ import { getCachedProfileAwemeItem } from './douyinProfileAwemeCache'
 import { buildSignedAwemeDetailUrl } from './douyinProfileSign'
 import { delayWithAbort, fetchWithTimeout, readResponseText, streamResponseToFile } from './httpClient'
 import { resolveDouyinInfoViaExtension } from './douyinResolveExtension'
+import { assertSafeRemoteUrl } from './securityValidation'
 
 const DETAIL_API_RETRY_DELAYS_MS = [1000, 2000, 5000]
 const DETAIL_API_MAX_ATTEMPTS = 3
@@ -94,7 +96,19 @@ export function isDouyinPostUnavailableError(value: unknown): boolean {
 }
 
 export function isDouyinUrl(url: string): boolean {
-  return /douyin\.com/i.test(url)
+  try {
+    const parsed = new URL(url.trim())
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
+    const host = parsed.hostname.toLowerCase()
+    return (
+      host === 'douyin.com' ||
+      host.endsWith('.douyin.com') ||
+      host === 'iesdouyin.com' ||
+      host.endsWith('.iesdouyin.com')
+    )
+  } catch {
+    return false
+  }
 }
 
 async function resolveShortUrl(
@@ -713,10 +727,11 @@ function normalizeEscapedPlayUrl(u: string): string {
 /** Pull signed CDN play URLs from hydrated share-page HTML (escaped JSON strings). */
 function extractCdnPlayUrlsFromHtml(html: string): string[] {
   const out: string[] = []
+  const seg = `(?:[^"'\\s\\\\<>]|\\\\/|\\\\u002[fF])`
   const patterns = [
-    /https?:\\?\/\\?\/[^"'\s\\<>]+douyinvod\.com[^"'\s\\<>]*/gi,
-    /https?:\\?\/\\?\/[^"'\s\\<>]+\.bytecdn\.com\/[^"'\s\\<>]*(?:mime_type=video|\/video\/)[^"'\s\\<>]*/gi,
-    /https?:\\?\/\\?\/[^"'\s\\<>]+(?:zjcdn|ixigua|amemv)\.com[^"'\s\\<>]*/gi,
+    new RegExp(`https?:\\\\?\\/\\\\?\\/${seg}+douyinvod\\.com${seg}*`, 'gi'),
+    new RegExp(`https?:\\\\?\\/\\\\?\\/${seg}+\\.bytecdn\\.com(?:\\/|\\\\\\/|\\\\u002[fF])${seg}*(?:mime_type=video|(?:\\/|\\\\\\/|\\\\u002[fF])video(?:\\/|\\\\\\/|\\\\u002[fF]))${seg}*`, 'gi'),
+    new RegExp(`https?:\\\\?\\/\\\\?\\/${seg}+(?:zjcdn|ixigua|amemv)\\.com${seg}*`, 'gi'),
     /https?:\/\/[^"'\s\\<>]+douyinvod\.com[^"'\s\\<>]*/gi,
   ]
   for (const re of patterns) {
@@ -763,7 +778,7 @@ async function fetchAwemeDetailItem(
 
   for (let attempt = 0; attempt < DETAIL_API_MAX_ATTEMPTS; attempt++) {
     if (attempt > 0) {
-      await sleep(DETAIL_API_RETRY_DELAYS_MS[attempt - 1] ?? 5000)
+      await delayWithAbort(DETAIL_API_RETRY_DELAYS_MS[attempt - 1] ?? 5000, options?.signal)
       throwIfDouyinAborted(options?.signal)
     }
 
@@ -1094,7 +1109,7 @@ export async function getDouyinInfo(
     const resolvedNoHash = resolved.split('#')[0].trim()
     if (
       /^https?:\/\//i.test(resolvedNoHash) &&
-      /douyin/i.test(resolvedNoHash) &&
+      isDouyinUrl(resolvedNoHash) &&
       !pageUrls.includes(resolvedNoHash)
     ) {
       pageUrls.push(resolvedNoHash)
@@ -1171,7 +1186,8 @@ export async function getDouyinInfo(
                 })
                 recovered = parseDouyinPageHtml(htmlCanon, contentId)
                 break
-              } catch {
+              } catch (canonErr) {
+                if (isDouyinAbortError(canonErr) || options?.signal?.aborted) throw canonErr
                 /* try next UA */
               }
             }
@@ -1199,6 +1215,7 @@ export async function getDouyinInfo(
           lastGetDouyinInfoError = ''
           return info
         } catch (e) {
+          if (isDouyinAbortError(e) || options?.signal?.aborted) throw e
           lastErr = e instanceof Error ? e.message : String(e)
           console.warn(`[douyin] ${pageUrl} (${uaMode}) failed:`, lastErr)
         }
@@ -1218,6 +1235,7 @@ export async function getDouyinInfo(
           signal: options?.signal,
         })
       } catch (shareChErr) {
+        if (isDouyinAbortError(shareChErr) || options?.signal?.aborted) throw shareChErr
         console.warn('[douyin] Mobile share Chromium failed; trying canonical (mobile UA)…', shareChErr)
         try {
           html = await fetchDouyinHtmlWithChromium(canonical, {
@@ -1228,6 +1246,7 @@ export async function getDouyinInfo(
             signal: options?.signal,
           })
         } catch (firstCh) {
+          if (isDouyinAbortError(firstCh) || options?.signal?.aborted) throw firstCh
           console.warn('[douyin] Canonical Chromium (mobile UA) failed, retrying with desktop UA…', firstCh)
           html = await fetchDouyinHtmlWithChromium(canonical, {
             cookiesFilePath,
@@ -1255,7 +1274,8 @@ export async function getDouyinInfo(
         })
         try {
           info = parseDouyinPageHtml(html, contentId)
-        } catch {
+        } catch (mobileParseErr) {
+          if (isDouyinAbortError(mobileParseErr) || options?.signal?.aborted) throw mobileParseErr
           html = await fetchDouyinHtmlWithChromium(canonical, {
             cookiesFilePath,
             timeoutMs: DOUYIN_CHROMIUM_FALLBACK_TIMEOUT_MS,
@@ -1281,6 +1301,7 @@ export async function getDouyinInfo(
         return info
       }
     } catch (e) {
+      if (isDouyinAbortError(e) || options?.signal?.aborted) throw e
       lastErr = e instanceof Error ? e.message : String(e)
       console.warn('[douyin] Chromium fallback failed:', lastErr)
     }
@@ -1469,12 +1490,17 @@ export async function downloadDouyinImageGallery(
   if (options?.signal?.aborted) controller.abort()
   else options?.signal?.addEventListener('abort', abortFromParent, { once: true })
   let failure: unknown
-  const headers = {
+  const baseHeaders = {
     'User-Agent': DESKTOP_UA,
     Referer: 'https://www.douyin.com/',
     'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-    ...(cookieHeader ? { Cookie: cookieHeader } : {}),
   } as Record<string, string>
+  const isDouyinMediaHost = (host: string): boolean => {
+    const h = host.toLowerCase()
+    return ['douyin.com', 'iesdouyin.com', 'douyinpic.com', 'byteimg.com', 'douyinvod.com', 'bytecdn.com', 'snssdk.com', 'amemv.com', 'ixigua.com', 'zjcdn.com'].some(
+      (root) => h === root || h.endsWith(`.${root}`)
+    )
+  }
 
   let completed = 0
   const bump = () => {
@@ -1491,6 +1517,14 @@ export async function downloadDouyinImageGallery(
         if (idx >= n) break
         const url = imageUrls[idx]
         const i = idx + 1
+        const safe = await assertSafeRemoteUrl(url)
+        if (!safe) {
+          throw new Error(`Media ${i} blocked: unsafe URL`)
+        }
+        const headers =
+          cookieHeader && isDouyinMediaHost(safe.url.hostname)
+            ? { ...baseHeaders, Cookie: cookieHeader }
+            : baseHeaders
         const res = await fetchWith429Backoff(url, {
           headers,
           redirect: 'follow',
@@ -1508,6 +1542,7 @@ export async function downloadDouyinImageGallery(
           maxBytes: 128 * 1024 * 1024,
         })
         if (bytes < 64) {
+          await unlink(dest).catch(() => undefined)
           throw new Error(`Media ${i} response too small`)
         }
         bump()
@@ -1522,7 +1557,10 @@ export async function downloadDouyinImageGallery(
   const pool = Math.min(GALLERY_IMAGE_PARALLEL, n)
   try {
     await Promise.allSettled(Array.from({ length: pool }, () => worker()))
-    if (failure !== undefined) throw failure
+    if (failure !== undefined) {
+      await rm(subDir, { recursive: true, force: true }).catch(() => undefined)
+      throw failure
+    }
     throwIfDouyinAborted(options?.signal)
   } finally {
     options?.signal?.removeEventListener('abort', abortFromParent)

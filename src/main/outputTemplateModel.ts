@@ -107,6 +107,9 @@ function filenameTemplateSegments(template: string): string[] {
 export function validateOutputTemplate(template: string, kind: TemplateKind): ValidateTemplateResult {
   if (typeof template !== 'string') return { ok: false, error: 'Unknown token' }
   if (template.length > 4096) return { ok: false, error: 'Template is too long' }
+  if (/^[a-zA-Z]:/.test(template.trim()) || template.trim().startsWith('/') || template.trim().startsWith('\\')) {
+    return { ok: false, error: 'Absolute template paths are not allowed' }
+  }
   if (/%\(/.test(template)) return { ok: false, error: 'Raw %( interpolation is not allowed' }
   if (hasParentPathSegment(template)) return { ok: false, error: 'Parent path segments (..) are not allowed' }
   if (kind === 'filename' && template.trim() === '') return { ok: false, error: 'Filename template is required' }

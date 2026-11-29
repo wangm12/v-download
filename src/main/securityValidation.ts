@@ -1,6 +1,8 @@
 import { readMediaSourceContext, mediaSourceReferer, readDownloadSelection } from '@v-download/shared'
 import { COOKIE_SYNC_DOMAINS, type ChromeSyncedCookie } from '@v-download/shared'
 import { timingSafeEqual } from 'node:crypto'
+import { lookup } from 'node:dns/promises'
+import { isIP } from 'node:net'
 
 const MEDIA_TYPES = new Set(['hls', 'dash', 'mpd', 'mp4', 'webm', 'flv', 'mkv', 'mp3', 'm4a', 'aac', 'opus', 'ogg', 'wav', 'flac', 'jpeg'])
 const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,128}$/
@@ -102,4 +104,181 @@ export function validateDownloadPayload(payload: unknown): { ok: true; value: Re
     } catch { return { ok: false, error: 'Invalid media source context' } }
   }
   return { ok: true, value: p }
+}
+
+const LOCAL_HOSTNAMES = new Set(['localhost', 'localhost.localdomain', 'ip6-localhost'])
+const DNS_LOOKUP_TIMEOUT_MS = 2_500
+
+function isPrivateIpv4Octets(octets: number[]): boolean {
+  if (octets.length !== 4 || octets.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) return true
+  const [a, b, c] = octets
+  if (a === 0 || a === 10 || a === 127) return true
+  if (a === 100 && b >= 64 && b <= 127) return true
+  if (a === 169 && b === 254) return true
+  if (a === 172 && b >= 16 && b <= 31) return true
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true
+  if (a === 192 && b === 168) return true
+  if (a === 198 && (b === 18 || b === 19)) return true
+  if (a === 198 && b === 51 && c === 100) return true
+  if (a === 203 && b === 0 && c === 113) return true
+  return a >= 224
+}
+
+function expandIpv6Hextets(raw: string): number[] | null {
+  const withoutZone = raw.split('%')[0]?.toLowerCase() ?? ''
+  if (!withoutZone) return null
+  const halves = withoutZone.split('::')
+  if (halves.length > 2) return null
+
+  const parsePart = (part: string): number[] | null => {
+    if (!part) return []
+    const tokens = part.split(':')
+    const out: number[] = []
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i]!
+      if (token.includes('.')) {
+        if (i !== tokens.length - 1) return null
+        const octets = token.split('.').map(Number)
+        if (octets.length !== 4 || octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null
+        out.push((octets[0]! << 8) | octets[1]!, (octets[2]! << 8) | octets[3]!)
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(token)) return null
+        out.push(Number.parseInt(token, 16))
+      }
+    }
+    return out
+  }
+
+  const head = parsePart(halves[0] ?? '')
+  const tail = halves.length === 2 ? parsePart(halves[1] ?? '') : []
+  if (!head || !tail) return null
+  if (halves.length === 1) return head.length === 8 ? head : null
+  const missing = 8 - (head.length + tail.length)
+  if (missing < 1) return null
+  return [...head, ...new Array<number>(missing).fill(0), ...tail]
+}
+
+function hextetsToIpv4Octets(high: number, low: number): number[] {
+  return [(high >> 8) & 0xff, high & 0xff, (low >> 8) & 0xff, low & 0xff]
+}
+
+/** True for loopback, private, link-local, carrier-grade NAT, multicast, and embedded-IPv4 tunnels. */
+export function isPrivateOrReservedIp(address: string): boolean {
+  const trimmed = address.trim().replace(/^\[|\]$/g, '').split('%')[0]?.toLowerCase() ?? ''
+  const addressType = isIP(trimmed)
+  if (addressType === 0) return false
+  if (addressType === 4) {
+    return isPrivateIpv4Octets(trimmed.split('.').map(Number))
+  }
+  const h = expandIpv6Hextets(trimmed)
+  if (!h) return true
+  const isAllZeroPrefix = h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0
+  // :: (unspecified), ::1 (loopback), ::/96 (IPv4-compatible)
+  if (isAllZeroPrefix && h[5] === 0) {
+    if (h[6] === 0 && (h[7] === 0 || h[7] === 1)) return true
+    if (h[6] !== 0 || h[7] > 1) return isPrivateIpv4Octets(hextetsToIpv4Octets(h[6]!, h[7]!))
+  }
+  // ::ffff:0:0/96 (IPv4-mapped IPv6, both dotted and hex forms)
+  if (isAllZeroPrefix && h[5] === 0xffff) {
+    return isPrivateIpv4Octets(hextetsToIpv4Octets(h[6]!, h[7]!))
+  }
+  // ::ffff:0:0:0/96 (IPv4-translated SIIT)
+  if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0xffff && h[5] === 0) {
+    return isPrivateIpv4Octets(hextetsToIpv4Octets(h[6]!, h[7]!))
+  }
+  // NAT64 64:ff9b::/96 and 64:ff9b:1::/48
+  if (h[0] === 0x0064 && h[1] === 0xff9b && (h[2] === 0 || h[2] === 1)) {
+    return isPrivateIpv4Octets(hextetsToIpv4Octets(h[6]!, h[7]!))
+  }
+  // 6to4 2002::/16
+  if (h[0] === 0x2002) {
+    return isPrivateIpv4Octets(hextetsToIpv4Octets(h[1]!, h[2]!))
+  }
+  // Teredo 2001::/32 and documentation 2001:db8::/32
+  if (h[0] === 0x2001 && (h[1] === 0x0000 || h[1] === 0x0db8)) return true
+  // ULA fc00::/7
+  if ((h[0]! & 0xfe00) === 0xfc00) return true
+  // Link-local fe80::/10, site-local fec0::/10
+  if ((h[0]! & 0xffc0) === 0xfe80 || (h[0]! & 0xffc0) === 0xfec0) return true
+  // Multicast ff00::/8
+  if ((h[0]! & 0xff00) === 0xff00) return true
+  return false
+}
+
+export interface SafeRemoteUrlResult {
+  url: URL
+  addresses: Array<{ address: string; family: number }>
+}
+
+export async function assertSafeRemoteUrl(
+  rawUrl: string,
+  options: { timeoutMs?: number } = {}
+): Promise<SafeRemoteUrlResult | null> {
+  let parsed: URL
+  try {
+    parsed = new URL(rawUrl)
+  } catch {
+    return null
+  }
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password) {
+    return null
+  }
+  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+  if (
+    !hostname ||
+    LOCAL_HOSTNAMES.has(hostname) ||
+    hostname.endsWith('.localhost') ||
+    hostname.endsWith('.local') ||
+    hostname.endsWith('.internal')
+  ) {
+    return null
+  }
+  if (isIP(hostname) !== 0) {
+    if (isPrivateOrReservedIp(hostname)) return null
+    return { url: parsed, addresses: [{ address: hostname, family: isIP(hostname) }] }
+  }
+
+  let timer: ReturnType<typeof setTimeout> | null = null
+  try {
+    const lookupPromise = lookup(hostname, { all: true, verbatim: true }).catch(() => null)
+    const timeoutPromise = new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), options.timeoutMs ?? DNS_LOOKUP_TIMEOUT_MS)
+      timer.unref?.()
+    })
+    const addresses = await Promise.race([lookupPromise, timeoutPromise])
+    if (!addresses || addresses.length === 0) return null
+    if (addresses.some((entry) => isPrivateOrReservedIp(entry.address))) return null
+    return { url: parsed, addresses }
+  } catch {
+    return null
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
+export function sanitizeHttpReferer(referer: unknown): string | undefined {
+  if (typeof referer !== 'string') return undefined
+  const trimmed = referer.trim()
+  if (!trimmed || trimmed.length > 4096 || /[\u0000-\u0020\u007f]/.test(trimmed)) return undefined
+  if (trimmed.startsWith('-')) return undefined
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined
+    return parsed.toString()
+  } catch {
+    return undefined
+  }
+}
+
+export function sanitizeHttpHeaderRecord(headers: unknown): Record<string, string> | undefined {
+  if (!headers || typeof headers !== 'object' || Array.isArray(headers)) return undefined
+  const entries = Object.entries(headers as Record<string, unknown>)
+  if (entries.length === 0 || entries.length > 32) return undefined
+  const clean: Record<string, string> = {}
+  for (const [k, v] of entries) {
+    if (!HEADER_NAME.test(k) || typeof v !== 'string') return undefined
+    if (v.length > 4096 || /[\u0000-\u0008\u000a-\u001f\u007f]/.test(v)) return undefined
+    clean[k] = v
+  }
+  return Object.keys(clean).length > 0 ? clean : undefined
 }

@@ -117,7 +117,6 @@ const TOOL_SCHEMAS: Array<{
 ]
 
 let logs: McpLogEntry[] = []
-let lastClientName = 'unknown'
 
 export function clearMcpLogs(): void {
   logs = []
@@ -240,11 +239,9 @@ function invokeTool(backend: McpJobBackend, name: string, rawArgs: unknown): { p
     if (!parsed.ok) return { payload: { error: parsed.error }, isError: true, errorCode: parsed.error.code }
     const record = backend.getJob(parsed.id)
     if (!record) return { payload: { error: { code: 'not_found', message: 'Job not found' } }, isError: true, errorCode: 'not_found' }
-    const owned = backend.ownedPathsFor(parsed.id)
     return {
       payload: {
         files: backend.artifactsFor(parsed.id),
-        directory: owned[0] ?? null,
       },
       isError: false,
     }
@@ -285,9 +282,6 @@ export function dispatchMcpJsonRpc(
   }
 
   if (req.method === 'initialize') {
-    const params = asArgs(req.params)
-    const client = asArgs(params.clientInfo)
-    if (typeof client.name === 'string' && client.name.trim()) lastClientName = client.name.trim().slice(0, 80)
     return {
       type: 'response',
       body: jsonRpcResult(req.id, {
@@ -311,13 +305,15 @@ export function dispatchMcpJsonRpc(
     const name = typeof params.name === 'string' ? params.name : ''
     const started = Date.now()
     const args = asArgs(params.arguments)
+    const meta = asArgs(params._meta)
+    const clientLabel = typeof meta.clientName === 'string' && meta.clientName.trim() ? meta.clientName.trim().slice(0, 80) : 'mcp'
     const called = invokeTool(backend, name, args)
     const category: 'read' | 'write' = WRITE_TOOLS.has(name as McpToolName) ? 'write' : 'read'
     recordMcpLog({
       timestamp: new Date().toISOString(),
       tool: name || 'unknown',
       category,
-      argumentSummary: `${lastClientName} · ${summarizeMcpArguments(name || 'unknown', args)}`,
+      argumentSummary: `${clientLabel} · ${summarizeMcpArguments(name || 'unknown', args)}`,
       success: !called.isError,
       elapsedMs: Date.now() - started,
       errorCode: called.errorCode ?? null,

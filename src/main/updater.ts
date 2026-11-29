@@ -34,9 +34,10 @@ export function getUpdaterStatus(): UpdaterStatus {
   return { ...status }
 }
 
-function publishStatus(next: UpdaterStatus, window?: BrowserWindow | null): void {
+function publishStatus(next: UpdaterStatus, getWindow: () => BrowserWindow | null): void {
   status = next
-  if (window && !window.isDestroyed()) window.webContents.send('update-status', getUpdaterStatus())
+  const win = getWindow()
+  if (win && !win.isDestroyed()) win.webContents.send('update-status', getUpdaterStatus())
 }
 
 function safeError(error: unknown): string {
@@ -44,25 +45,29 @@ function safeError(error: unknown): string {
   return message.replace(/https?:\/\/[^\s]+/gi, '[redacted-url]').slice(0, 240)
 }
 
-export async function initializeUpdater(window: BrowserWindow | null): Promise<boolean> {
+export async function initializeUpdater(
+  windowOrGetter: BrowserWindow | null | (() => BrowserWindow | null)
+): Promise<boolean> {
   if (initialized || !app.isPackaged) return false
   const config = getUpdaterConfig()
   if (!config) return false
   initialized = true
+  const getWindow = typeof windowOrGetter === 'function' ? windowOrGetter : () => windowOrGetter
   try {
     const { autoUpdater } = await import('electron-updater')
     autoUpdater.autoDownload = true
     autoUpdater.autoInstallOnAppQuit = true
     autoUpdater.setFeedURL({ provider: 'generic', url: config.providerUrl })
-    autoUpdater.on('checking-for-update', () => publishStatus({ state: 'checking' }, window))
-    autoUpdater.on('update-available', (info) => publishStatus({ state: 'available', version: info.version }, window))
-    autoUpdater.on('update-downloaded', (info) => publishStatus({ state: 'downloaded', version: info.version }, window))
-    autoUpdater.on('error', (error) => publishStatus({ state: 'error', error: safeError(error) }, window))
-    publishStatus({ state: 'idle' }, window)
+    autoUpdater.on('checking-for-update', () => publishStatus({ state: 'checking' }, getWindow))
+    autoUpdater.on('update-available', (info) => publishStatus({ state: 'available', version: info.version }, getWindow))
+    autoUpdater.on('update-not-available', () => publishStatus({ state: 'idle' }, getWindow))
+    autoUpdater.on('update-downloaded', (info) => publishStatus({ state: 'downloaded', version: info.version }, getWindow))
+    autoUpdater.on('error', (error) => publishStatus({ state: 'error', error: safeError(error) }, getWindow))
+    publishStatus({ state: 'idle' }, getWindow)
     await autoUpdater.checkForUpdates()
     return true
   } catch (error) {
-    publishStatus({ state: 'error', error: safeError(error) }, window)
+    publishStatus({ state: 'error', error: safeError(error) }, getWindow)
     return false
   }
 }

@@ -147,7 +147,7 @@ export const DownloadItem = memo(function DownloadItem({ download, selected = fa
       }}
     >
       <div className="flex-shrink-0 relative w-[106px] h-[60px] rounded-lg overflow-hidden bg-surface ring-1 ring-inset ring-divider-subtle">
-        <ThumbnailImage src={thumbnail} referer={url || undefined} />
+        <ThumbnailImage src={thumbnail} referer={url || undefined} taskId={id} />
         <div className="absolute inset-0 flex items-center justify-center bg-black/25">
           <Play className="w-6 h-6 text-white/90" fill="currentColor" />
         </div>

@@ -22,6 +22,7 @@ import {
   normalizeIntegrationSettings,
   validateSettingUpdate as validateIntegrationSettingUpdate
 } from './settingsIntegration'
+import { normalizeDownloadDirectory } from './settingsModel'
 import {
   DEFAULT_FILENAME_TEMPLATE,
   DEFAULT_FOLDER_NAME_TEMPLATE,
@@ -242,14 +243,13 @@ function load(): SettingsSchema {
     }
   } catch {
     cache = { ...defaults }
-    if (!cache.downloadDir) cache.downloadDir = app.getPath('downloads')
   }
-  if (!cache!.downloadDir) cache!.downloadDir = app.getPath('downloads')
   normalizeLoadedSettings(cache!)
   return cache!
 }
 
 function normalizeLoadedSettings(s: SettingsSchema): void {
+  s.downloadDir = normalizeDownloadDirectory(s.downloadDir, app.getPath('downloads'))
   let concurrency = Number(s.concurrency)
   if (!Number.isFinite(concurrency)) concurrency = 3
   s.concurrency = Math.min(3, Math.max(1, Math.floor(concurrency)))
@@ -416,6 +416,9 @@ export function setEnginePathStrict(key: 'ytdlpPath' | 'ffmpegPath', value: stri
   }
 }
 
+const ALLOWED_EXTERNAL_DOWNLOADERS = new Set(['', 'aria2c', 'curl', 'wget', 'ffmpeg'])
+const DANGEROUS_DOWNLOAD_DIRS = new Set(['/', '\\', '/System', '/etc', '/usr', '/bin', '/sbin', '/var', '/private'])
+
 export function validateSettingUpdate(key: string, value: unknown): value is SettingsSchema[keyof SettingsSchema] {
   if (key === 'cookiesPath') return false
   if (typeof value === 'string' && value.length > 4096) return false
@@ -430,8 +433,16 @@ export function validateSettingUpdate(key: string, value: unknown): value is Set
   if (key === 'remoteApiBind') return value === '127.0.0.1' || value === '0.0.0.0'
   if (key === 'remoteApiToken') return typeof value === 'string' && (value === '' || /^[A-Za-z0-9_-]{16,128}$/.test(value))
   if (['defaultVideoQuality', 'defaultAudioQuality'].includes(key)) return typeof value === 'string' && /^(?:\d{1,4}|best)$/.test(value)
-  if (['cookiesFromBrowser', 'douyinBulkRunPyPath', 'douyinBulkConfigPath', 'douyinBulkOutputPath', 'ytdlpPath', 'ffmpegPath', 'ytdlpExternalDownloader'].includes(key)) return typeof value === 'string' && !/[\0\r\n]/.test(value)
-  if (key === 'downloadDir') return typeof value === 'string' && value.length > 0
+  if (key === 'ytdlpExternalDownloader') return typeof value === 'string' && ALLOWED_EXTERNAL_DOWNLOADERS.has(value.trim().toLowerCase())
+  if (key === 'cookiesFromBrowser') return typeof value === 'string' && !/[\0\r\n]/.test(value) && !value.trim().startsWith('-') && !value.includes('..')
+  if (['douyinBulkRunPyPath', 'douyinBulkConfigPath', 'douyinBulkOutputPath', 'ytdlpPath', 'ffmpegPath'].includes(key)) return typeof value === 'string' && !/[\0\r\n]/.test(value)
+  if (key === 'downloadDir') {
+    if (typeof value !== 'string') return false
+    const trimmed = value.trim()
+    if (!trimmed || /[\0\r\n]/.test(trimmed)) return false
+    if (DANGEROUS_DOWNLOAD_DIRS.has(trimmed) || /^[a-zA-Z]:[\\/]?$/.test(trimmed)) return false
+    return true
+  }
   if (key === 'directMediaEngine') return value === 'auto' || value === 'ffmpeg' || value === 'ytdlp'
   if (key === 'uiLanguage') return value === 'system' || value === 'en' || value === 'zh-CN' || value === 'zh-TW'
   if (key === 'youtubePlaylistMode') return value === 'native' || value === 'fanout'

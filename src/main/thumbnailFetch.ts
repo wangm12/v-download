@@ -1,62 +1,36 @@
-import { lookup } from 'node:dns/promises'
-import { isIP } from 'node:net'
+import { Agent, fetch as undiciFetch, type Dispatcher } from 'undici'
+import { dispatcherForProxy } from './httpClient'
+import { assertSafeRemoteUrl, isPrivateOrReservedIp, sanitizeHttpReferer } from './securityValidation'
+import * as settings from './settings'
 import { normalizeThumbnailUrl } from './ytdlp'
 
 const MAX_BYTES = 2 * 1024 * 1024
 const MAX_REDIRECTS = 3
 const REQUEST_TIMEOUT_MS = 12_000
-const LOOKUP_TIMEOUT_MS = 2_500
-const LOCAL_HOSTNAMES = new Set(['localhost', 'localhost.localdomain', 'ip6-localhost'])
+const ALLOWED_DATA_URL_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp|avif);base64,[A-Za-z0-9+/=]+$/i
 
-function isPrivateIpv4(address: string): boolean {
-  const octets = address.split('.').map(Number)
-  if (octets.length !== 4 || octets.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) return true
-  const [a, b] = octets
-  return a === 0 || a === 10 || a === 127 || (a === 100 && b >= 64 && b <= 127) ||
-    (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && b === 168) || (a === 198 && (b === 18 || b === 19)) || a >= 224
-}
-
-function isPrivateIp(address: string): boolean {
-  const normalized = address.toLowerCase()
-  const addressType = isIP(normalized)
-  if (addressType === 0) return false
-  if (addressType === 4) return isPrivateIpv4(normalized)
-  if (addressType !== 6) return true
-  if (normalized === '::' || normalized === '::1' || normalized.startsWith('fc') || normalized.startsWith('fd') || /^fe[89ab]/.test(normalized)) return true
-  const mapped = normalized.match(/^(?:0*:){0,5}ffff:(\d+\.\d+\.\d+\.\d+)$/)
-  return Boolean(mapped && isPrivateIpv4(mapped[1]))
-}
-
-async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | null> {
-  let timer: ReturnType<typeof setTimeout> | null = null
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<null>((resolve) => {
-        timer = setTimeout(() => resolve(null), timeoutMs)
-      })
-    ])
-  } finally {
-    if (timer) clearTimeout(timer)
+const pinnedDirectDispatcher = new Agent({
+  connect: {
+    lookup: (hostname, options, callback) => {
+      import('node:dns').then((dns) => {
+        dns.lookup(hostname, { ...options, all: true, verbatim: true }, (err, addresses) => {
+          if (err) return callback(err, '')
+          const list = Array.isArray(addresses) ? addresses : []
+          const safe = list.filter((entry) => !isPrivateOrReservedIp(entry.address))
+          if (safe.length === 0) {
+            return callback(new Error('Blocked private or reserved IP address'), '')
+          }
+          if ((options as { all?: boolean })?.all) {
+            return (callback as unknown as (e: NodeJS.ErrnoException | null, a: typeof safe) => void)(null, safe)
+          }
+          return callback(null, safe[0]!.address, safe[0]!.family)
+        })
+      }).catch((err) => callback(err as NodeJS.ErrnoException, ''))
+    }
   }
-}
+})
 
-async function isSafeRemoteUrl(rawUrl: string): Promise<boolean> {
-  let parsed: URL
-  try {
-    parsed = new URL(rawUrl)
-  } catch {
-    return false
-  }
-  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password) return false
-  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '')
-  if (LOCAL_HOSTNAMES.has(hostname) || hostname.endsWith('.localhost') || hostname.endsWith('.local') || isPrivateIp(hostname)) return false
-  const addresses = await withTimeout(lookup(hostname, { all: true, verbatim: true }), LOOKUP_TIMEOUT_MS)
-  return Boolean(addresses?.length && addresses.every((entry) => !isPrivateIp(entry.address)))
-}
-
-function imageMimeFromBytes(buf: Buffer): string | null {
+export function imageMimeFromBytes(buf: Buffer): string | null {
   if (buf.length >= 8 && buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return 'image/png'
   if (buf.length >= 3 && buf.subarray(0, 3).equals(Buffer.from([0xff, 0xd8, 0xff]))) return 'image/jpeg'
   if (buf.length >= 6 && (buf.subarray(0, 6).toString('ascii') === 'GIF87a' || buf.subarray(0, 6).toString('ascii') === 'GIF89a')) return 'image/gif'
@@ -89,51 +63,97 @@ async function readLimitedBody(res: Response): Promise<Buffer | null> {
   }
 }
 
-function refererForUrl(url: string, explicit?: string): string | undefined {
-  if (explicit?.trim() && explicit.length <= 2048 && !/[\r\n]/.test(explicit)) {
-    try {
-      const parsed = new URL(explicit.trim())
-      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') return parsed.toString()
-    } catch {
-      /* ignore invalid explicit referers */
-    }
-  }
+function hostDefaultReferer(url: string): string | undefined {
   try {
     const host = new URL(url).hostname.toLowerCase()
-    if (host.endsWith('hdslb.com') || host.endsWith('bilibili.com')) {
-      return 'https://www.bilibili.com/'
-    }
+    if (host.endsWith('hdslb.com') || host.endsWith('bilibili.com')) return 'https://www.bilibili.com/'
+    if (host.endsWith('xhscdn.com') || host.endsWith('xiaohongshu.com')) return 'https://www.xiaohongshu.com/'
+    if (host.endsWith('douyinpic.com') || host.endsWith('byteimg.com') || host.endsWith('douyin.com')) return 'https://www.douyin.com/'
+    if (host.endsWith('tiktokcdn.com') || host.endsWith('tiktokcdn-us.com') || host.endsWith('tiktokcdn-eu.com')) return 'https://www.tiktok.com/'
   } catch {
     /* ignore */
   }
   return undefined
 }
 
-/** Fetch a remote cover through the main process (CSP-safe data URL for renderer). */
-export async function fetchRemoteThumbnailDataUrl(
+function refererForUrl(url: string, explicit?: string): string | undefined {
+  return sanitizeHttpReferer(explicit) ?? hostDefaultReferer(url)
+}
+
+function parseAllowedDataUrl(dataUrl: string): { buffer: Buffer; mime: string } | null {
+  if (dataUrl.length > MAX_BYTES * 2 || !ALLOWED_DATA_URL_RE.test(dataUrl)) return null
+  const commaIdx = dataUrl.indexOf(',')
+  if (commaIdx <= 0) return null
+  const rawBase64 = dataUrl.slice(commaIdx + 1)
+  const buf = Buffer.from(rawBase64, 'base64')
+  if (buf.length < 64 || buf.length > MAX_BYTES) return null
+  const mime = imageMimeFromBytes(buf)
+  return mime ? { buffer: buf, mime } : null
+}
+
+/** Fetch a remote thumbnail as validated image bytes + magic-checked MIME type. */
+export async function fetchRemoteThumbnailBuffer(
   url: string,
-  referer?: string
-): Promise<string | null> {
+  referer?: string,
+  options: { signal?: AbortSignal; proxyUrl?: string } = {}
+): Promise<{ buffer: Buffer; mime: string } | null> {
+  if (options.signal?.aborted) return null
   const normalized = normalizeThumbnailUrl(url)
   if (!normalized) return null
-  if (normalized.startsWith('data:')) return normalized.length <= MAX_BYTES * 2 ? normalized : null
-  if (!(await isSafeRemoteUrl(normalized))) return null
+  if (normalized.startsWith('data:')) {
+    return parseAllowedDataUrl(normalized)
+  }
 
-  const headers: Record<string, string> = {
+  const initialSafe = await assertSafeRemoteUrl(normalized)
+  if (!initialSafe) return null
+
+  const proxyUrl = (options.proxyUrl ?? settings.get('proxyUrl') ?? '').trim()
+  let dispatcher: Dispatcher = pinnedDirectDispatcher
+  if (proxyUrl) {
+    try {
+      dispatcher = dispatcherForProxy(proxyUrl)
+    } catch {
+      dispatcher = pinnedDirectDispatcher
+    }
+  }
+
+  const baseHeaders: Record<string, string> = {
     'User-Agent':
       'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
     Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8'
   }
-  const ref = refererForUrl(normalized, referer)
-  if (ref) headers.Referer = ref
 
-  let currentUrl = normalized
+  let currentUrl = initialSafe.url.toString()
+  let currentOrigin = initialSafe.url.origin
+  let currentReferer = refererForUrl(currentUrl, referer)
+
   for (let redirect = 0; redirect <= MAX_REDIRECTS; redirect += 1) {
-    if (!(await isSafeRemoteUrl(currentUrl))) return null
+    if (options.signal?.aborted) return null
+    const safeHop = redirect === 0 ? initialSafe : await assertSafeRemoteUrl(currentUrl)
+    if (!safeHop) return null
+
+    if (redirect > 0 && safeHop.url.origin !== currentOrigin) {
+      // Never forward an origin-specific Referer across cross-origin redirects.
+      currentReferer = hostDefaultReferer(currentUrl)
+      currentOrigin = safeHop.url.origin
+    }
+
+    const headers: Record<string, string> = { ...baseHeaders }
+    if (currentReferer) headers.Referer = currentReferer
+
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
+    timer.unref?.()
+    const onAbort = () => controller.abort()
+    options.signal?.addEventListener('abort', onAbort, { once: true })
+
     try {
-      const res = await fetch(currentUrl, { headers, redirect: 'manual', signal: controller.signal })
+      const res = (await undiciFetch(currentUrl, {
+        headers,
+        redirect: 'manual',
+        signal: controller.signal,
+        dispatcher
+      } as NonNullable<Parameters<typeof undiciFetch>[1]>)) as unknown as Response
 
       if ([301, 302, 303, 307, 308].includes(res.status)) {
         const location = res.headers.get('location')
@@ -151,21 +171,34 @@ export async function fetchRemoteThumbnailDataUrl(
         return null
       }
 
-      const declaredMime = (res.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase()
-      if (declaredMime && !declaredMime.startsWith('image/')) {
+      const declaredMime = (res.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase()
+      if (declaredMime === 'image/svg+xml' || (declaredMime && !declaredMime.startsWith('image/'))) {
         await res.body?.cancel().catch(() => {})
         return null
       }
       const buf = await readLimitedBody(res)
       if (!buf || buf.length < 64) return null
-      const mime = declaredMime.startsWith('image/') ? declaredMime : imageMimeFromBytes(buf)
+      // Always verify actual image magic bytes to block SVG/HTML/binary smuggling.
+      const mime = imageMimeFromBytes(buf)
       if (!mime) return null
-      return `data:${mime};base64,${buf.toString('base64')}`
+      return { buffer: buf, mime }
     } catch {
       return null
     } finally {
       clearTimeout(timer)
+      options.signal?.removeEventListener('abort', onAbort)
     }
   }
   return null
+}
+
+/** Fetch a remote cover through the main process (CSP-safe data URL for renderer). */
+export async function fetchRemoteThumbnailDataUrl(
+  url: string,
+  referer?: string,
+  options: { signal?: AbortSignal; proxyUrl?: string } = {}
+): Promise<string | null> {
+  const result = await fetchRemoteThumbnailBuffer(url, referer, options)
+  if (!result) return null
+  return `data:${result.mime};base64,${result.buffer.toString('base64')}`
 }

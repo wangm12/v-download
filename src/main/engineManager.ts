@@ -2,8 +2,8 @@ import { app } from 'electron'
 import { createHash, randomUUID } from 'node:crypto'
 import { constants as fsConstants } from 'node:fs'
 import { createWriteStream } from 'node:fs'
-import { chmod, copyFile, mkdir, readFile, rm, stat, rename } from 'node:fs/promises'
-import { join } from 'node:path'
+import { chmod, copyFile, lstat, mkdir, readFile, realpath, rm, stat, rename } from 'node:fs/promises'
+import { isAbsolute, join, relative, resolve as resolvePath, sep } from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { pipeline } from 'node:stream/promises'
@@ -108,9 +108,12 @@ function validHttpsUrl(value: unknown): value is string {
   }
 }
 
+const MAX_MANIFEST_BYTES = 2 * 1024 * 1024
+
 async function fetchJson(url: string): Promise<any> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), CHECK_TIMEOUT_MS)
+  timer.unref?.()
   try {
     const response = await fetch(url, {
       signal: controller.signal,
@@ -119,11 +122,29 @@ async function fetchJson(url: string): Promise<any> {
         'User-Agent': 'V-Download engine manager'
       }
     })
-    if (!response.ok) {
+    if (response.url && !validHttpsUrl(response.url)) {
+      await response.body?.cancel().catch(() => undefined)
+      throw new Error('Engine update manifest redirected to an invalid URL')
+    }
+    if (!response.ok || !response.body) {
       await response.body?.cancel().catch(() => undefined)
       throw new Error(`Engine update check failed (${response.status})`)
     }
-    return await response.json()
+    const reader = response.body.getReader()
+    const chunks: Buffer[] = []
+    let total = 0
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      const chunk = Buffer.from(value)
+      total += chunk.length
+      if (total > MAX_MANIFEST_BYTES) {
+        await reader.cancel().catch(() => undefined)
+        throw new Error('Engine update manifest exceeded size limit')
+      }
+      chunks.push(chunk)
+    }
+    return JSON.parse(Buffer.concat(chunks, total).toString('utf8'))
   } finally {
     clearTimeout(timer)
   }
@@ -311,14 +332,36 @@ async function extractArchive(
   extractDir: string
 ): Promise<void> {
   await mkdir(extractDir, { recursive: true })
-  await execFileAsync('unzip', ['-q', '-o', archivePath, '-d', extractDir], { timeout: 30_000 })
   const member = descriptor.archiveMember || descriptor.name
-  const extractedPath = join(extractDir, member)
-  if (!extractedPath.startsWith(`${extractDir}${process.platform === 'win32' ? '\\' : '/'}`)) {
+  if (isAbsolute(member) || member.replace(/\\/g, '/').split('/').includes('..')) {
     throw new Error(`${descriptor.name} archive member path is invalid`)
   }
-  await verifyExecutable(extractedPath, descriptor)
-  await rename(extractedPath, destination)
+  const listing = await execFileAsync('unzip', ['-Z1', archivePath], { timeout: 15_000, maxBuffer: 1024 * 1024 })
+  for (const entry of listing.stdout.split(/\r?\n/)) {
+    const trimmed = entry.trim()
+    if (!trimmed) continue
+    if (isAbsolute(trimmed) || trimmed.replace(/\\/g, '/').split('/').includes('..')) {
+      throw new Error(`${descriptor.name} archive contains unsafe path`)
+    }
+  }
+  await execFileAsync('unzip', ['-q', '-o', archivePath, '-d', extractDir], { timeout: 30_000 })
+  const extractRoot = await realpath(extractDir)
+  const extractedPath = resolvePath(extractRoot, member)
+  const rel = relative(extractRoot, extractedPath)
+  if (!rel || rel.startsWith(`..${sep}`) || rel === '..' || isAbsolute(rel)) {
+    throw new Error(`${descriptor.name} archive member path is invalid`)
+  }
+  const st = await lstat(extractedPath)
+  if (!st.isFile() || st.isSymbolicLink()) {
+    throw new Error(`${descriptor.name} extracted target is not a regular file`)
+  }
+  const realTarget = await realpath(extractedPath)
+  const realRel = relative(extractRoot, realTarget)
+  if (!realRel || realRel.startsWith(`..${sep}`) || realRel === '..' || isAbsolute(realRel)) {
+    throw new Error(`${descriptor.name} extracted target escapes extract directory`)
+  }
+  await verifyExecutable(realTarget, descriptor)
+  await rename(realTarget, destination)
 }
 
 async function updateEngineOnce(name: EngineName): Promise<EngineStatus[]> {
@@ -388,9 +431,9 @@ async function updateEngineOnce(name: EngineName): Promise<EngineStatus[]> {
     }
     throw error
   } finally {
-    await rm(archivePath, { force: true })
-    await rm(stagedPath, { force: true })
-    await rm(extractDir, { recursive: true, force: true })
+    await rm(archivePath, { force: true }).catch(() => undefined)
+    await rm(stagedPath, { force: true }).catch(() => undefined)
+    await rm(extractDir, { recursive: true, force: true }).catch(() => undefined)
   }
   return getEngineStatuses()
 }

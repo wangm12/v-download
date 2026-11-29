@@ -121,6 +121,8 @@ export function OnboardingWizard({ settings, onComplete }: OnboardingWizardProps
     setBusy(true)
     try {
       await onComplete()
+    } catch {
+      // Keep the button usable if completion fails transiently.
     } finally {
       setBusy(false)
     }
@@ -141,7 +143,7 @@ export function OnboardingWizard({ settings, onComplete }: OnboardingWizardProps
             </button></li>)}
           </ol>
         </nav>
-        <main className="min-h-0 flex-1 overflow-y-auto px-5 py-5">
+        <div className="min-h-0 flex-1 overflow-y-auto px-5 py-5">
           <p className="mb-3 text-xs text-muted-foreground">{t('ui.stepOf', { step: step + 1, total: steps.length })}{(step === 1 || step === 3) && ` · ${t('ui.optional')}`}</p>
           {step === 0 && <section><h2 className="text-lg font-semibold">{t(enginesReady ? 'ui.engineReady' : 'ui.engineMissing')}</h2><p className="mt-2 text-sm text-muted-foreground">{t('ui.engineHint')}</p>
             <details className="v-disclosure mt-4" open={!enginesReady}><summary><ChevronDown className="v-chevron h-3.5 w-3.5" aria-hidden />{t('ui.technicalDetails')}</summary>
@@ -163,7 +165,7 @@ export function OnboardingWizard({ settings, onComplete }: OnboardingWizardProps
             </details>
           </section>}
           {note && <p className="mt-4 break-words text-xs leading-relaxed text-error" role="status">{note}</p>}
-        </main>
+        </div>
         <footer className="flex shrink-0 items-center justify-between gap-3 border-t border-divider-subtle px-5 py-4">
           <button type="button" onClick={() => step === 0 ? void skip() : setStep((current) => current - 1)} disabled={busy} className="v-button-ghost">{step > 0 && <ChevronLeft className="h-3.5 w-3.5" aria-hidden />}{t(step === 0 ? 'ui.skipSetup' : 'ui.back')}</button>
           <button type="button" onClick={() => void next()} disabled={busy} className="v-button-primary">{busy && <Loader2 className="h-4 w-4 animate-spin" aria-hidden />}{t(step === 3 ? 'ui.finish' : 'ui.continue')}{step < 3 && <ChevronRight className="h-3.5 w-3.5" aria-hidden />}</button>

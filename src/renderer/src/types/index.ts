@@ -154,7 +154,7 @@ export interface EngineStatus {
   canUpdate: boolean
 }
 
-export type NativeAuthSite = 'youtube' | 'douyin' | 'tiktok' | 'bilibili' | 'xiaohongshu' | 'x'
+export type NativeAuthSite = 'youtube' | 'douyin' | 'tiktok' | 'bilibili' | 'xiaohongshu' | 'x' | 'reddit'
 
 export interface NativeAuthAccountStatus {
   site: NativeAuthSite
@@ -235,7 +235,9 @@ export interface DouyinBulkJobStatus {
 export interface DownloadActions {
   cancel: (id: string) => void
   pause: (id: string) => void
+  pauseMany: (ids: string[]) => void
   retry: (id: string) => void
+  retryMany: (ids: string[]) => void
   remove: (id: string) => void
   removeWithFiles: (id: string) => void
   removeMany: (ids: string[]) => void

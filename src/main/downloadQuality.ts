@@ -1,4 +1,4 @@
-import { audioLanguageMatches, sourceVideoMatches, type DownloadSelection } from '@v-download/shared'
+import { audioLanguageMatches, effectiveVideoHeight, sourceVideoMatches, type DownloadSelection } from '@v-download/shared'
 import { videoFacts, type ProbeStreamFacts } from './probeStreamFacts'
 export type DownloadQuality = number | 'best'
 
@@ -27,9 +27,12 @@ export function selectAdaptiveVideoStreams(metadata: unknown, quality: DownloadQ
     const audio = matchingAudio(streams).sort((a, b) => (Number(b.bit_rate) || 0) - (Number(a.bit_rate) || 0))[0]
     return audio ? { ok: true, streamMaps: [audio.index] } : { ok: false, error: 'No audio stream satisfies the selected language.' }
   }
-  const videos = streams.filter((s) => s.codec_type === 'video' &&
-    typeof s.height === 'number' && s.height > 0 && (selection ? sourceVideoMatches(selection, videoFacts(s)) : (limit === 'best' || s.height <= limit)))
-    .sort((a, b) => (b.height! - a.height!) || (Number(b.bit_rate) || 0) - (Number(a.bit_rate) || 0))
+  const videos = streams.filter((s) => {
+    if (s.codec_type !== 'video') return false
+    const effective = effectiveVideoHeight(s)
+    return effective !== undefined && (selection ? sourceVideoMatches(selection, videoFacts(s)) : (limit === 'best' || effective <= limit))
+  })
+    .sort((a, b) => (effectiveVideoHeight(b)! - effectiveVideoHeight(a)!) || (Number(b.bit_rate) || 0) - (Number(a.bit_rate) || 0))
   const video = videos[0]
   if (!video) return { ok: false, error: `No video rendition satisfies the selected quality (${limit === 'best' ? 'best' : `${limit}p maximum`}).` }
   const programs = Array.isArray(record?.programs) ? record.programs : []

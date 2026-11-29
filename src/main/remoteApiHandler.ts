@@ -73,14 +73,27 @@ export function dispatchRemoteApi(request: RemoteApiRequest, backend: RemoteJobB
   }
 
   if (pathname === '/mcp') {
+    if (!hasApiAuth(request.headers ?? {}, backend.getToken())) {
+      return jsonError(401, { code: 'unauthorized', message: 'Authorization Bearer token required' })
+    }
+    const rawOrigin = request.headers?.origin
+    const originHeader = Array.isArray(rawOrigin) ? rawOrigin[0] : rawOrigin
+    if (typeof originHeader === 'string' && originHeader.trim()) {
+      try {
+        const parsedOrigin = new URL(originHeader.trim())
+        const host = parsedOrigin.hostname.toLowerCase()
+        if (host !== '127.0.0.1' && host !== 'localhost' && host !== '[::1]') {
+          return jsonError(403, { code: 'forbidden', message: 'Invalid MCP Origin header' })
+        }
+      } catch {
+        return jsonError(403, { code: 'forbidden', message: 'Invalid MCP Origin header' })
+      }
+    }
     if (method === 'GET') {
       return { type: 'json', status: 405, body: { error: { code: 'method_not_allowed', message: 'Use POST /mcp' } } }
     }
     if (method !== 'POST') {
       return jsonError(404, { code: 'not_found', message: 'Not found' })
-    }
-    if (!hasApiAuth(request.headers ?? {}, backend.getToken())) {
-      return jsonError(401, { code: 'unauthorized', message: 'Authorization Bearer token required' })
     }
     const mcp = dispatchMcpJsonRpc(request.body, backend)
     if (mcp.type === 'notification') return { type: 'empty', status: 204 }

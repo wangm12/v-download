@@ -3,13 +3,26 @@ import { appendFileSync, mkdirSync, existsSync, renameSync, statSync } from 'fs'
 import { join, dirname } from 'path'
 
 const MAX_BYTES_BEFORE_ROTATE = 4 * 1024 * 1024
-export function redact(value: unknown): unknown {
+export function redact(value: unknown, seen = new WeakSet<object>()): unknown {
   if (typeof value === 'string') return value
-    .replace(/([?&](?:token|sig|signature|expires|auth|key|cookie|headers)=)[^&\s]*/gi, '$1REDACTED')
+    .replace(/([?&](?:token|sig|signature|expires|auth|key|cookie|headers|xsec_token|msToken|X-Bogus|a_bogus|sign)=)[^&\s]*/gi, '$1REDACTED')
     .replace(/((?:cookie|authorization|x-vdownload-capability)\s*[:=]\s*)[^,\s]+/gi, '$1REDACTED')
     .replace(/\/(?:Users|home|tmp)\/[^\s'"`]+/g, '[PATH]')
-  if (Array.isArray(value)) return value.map(redact)
-  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, /cookie|authorization|headers|secret|token|password|capability|pairing/i.test(k) ? '[REDACTED]' : redact(v)]))
+  if (Array.isArray(value)) {
+    if (seen.has(value)) return '[Circular]'
+    seen.add(value)
+    return value.map((item) => redact(item, seen))
+  }
+  if (value && typeof value === 'object') {
+    if (seen.has(value)) return '[Circular]'
+    seen.add(value)
+    return Object.fromEntries(
+      Object.entries(value).map(([k, v]) => [
+        k,
+        /cookie|authorization|headers|secret|token|password|capability|pairing/i.test(k) ? '[REDACTED]' : redact(v, seen)
+      ])
+    )
+  }
   return value
 }
 

@@ -12,11 +12,27 @@ export function CapturedMediaDetails({ download }: { download: Download }) {
   const [error, setError] = useState('')
   const [sourcePage, setSourcePage] = useState(download.sourceContext?.pageUrl || download.url)
   const generation = useRef(0)
-  useEffect(() => () => { generation.current++; void window.api.cancelMediaInspection(download.id) }, [download.id])
-  useEffect(() => { generation.current++; setInspection(null); setBusy(false); void window.api.cancelMediaInspection(download.id) }, [download.id, download.mediaUrl])
+  const inspectionActiveRef = useRef(false)
+  useEffect(() => () => {
+    generation.current++
+    if (inspectionActiveRef.current) {
+      inspectionActiveRef.current = false
+      void window.api?.cancelMediaInspection?.(download.id)
+    }
+  }, [download.id])
+  useEffect(() => {
+    generation.current++
+    setInspection(null)
+    setBusy(false)
+    if (inspectionActiveRef.current) {
+      inspectionActiveRef.current = false
+      void window.api?.cancelMediaInspection?.(download.id)
+    }
+  }, [download.id, download.mediaUrl])
   const inactive = ['error', 'paused', 'interrupted', 'cancelled'].includes(download.status)
   const inspect = async () => {
     const token = ++generation.current
+    inspectionActiveRef.current = true
     setBusy(true); setError('')
     try {
       const result = await window.api.inspectDownloadMedia(download.id)
@@ -24,7 +40,12 @@ export function CapturedMediaDetails({ download }: { download: Download }) {
       if (result.data) setInspection(result.data)
       else setError(result.error || t('capture.failed'))
     } catch { if (token === generation.current) setError(t('capture.failed')) }
-    finally { if (token === generation.current) setBusy(false) }
+    finally {
+      if (token === generation.current) {
+        inspectionActiveRef.current = false
+        setBusy(false)
+      }
+    }
   }
   const begin = async () => {
     setOpening(true); setError('')

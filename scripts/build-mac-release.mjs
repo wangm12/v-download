@@ -2,10 +2,12 @@ import { cp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { existsSync, readFileSync as readSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
+import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { verifySqlitePrebuild } from './sqlite-runtime.mjs'
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)))
+const require = createRequire(import.meta.url)
 const arch = process.argv[2] || process.env.RELEASE_ARCH || process.env.npm_config_arch || 'arm64'
 if (!['arm64', 'x64'].includes(arch)) { console.error('MAC RELEASE BUILD BLOCKED: choose arm64 or x64; use separate commands for separate releases'); process.exit(1) }
 const stagingRoot = join(root, '.release-staging')
@@ -93,6 +95,18 @@ function envForElectronBuilder() {
   }
   return env
 }
+async function writeElectronBuilderConfig() {
+  const { version } = require('electron/package.json')
+  const filename = `electron-v${version}-darwin-${arch}.zip`
+  const checksum = require('electron/checksums.json')[filename]
+  if (!/^[a-f0-9]{64}$/i.test(checksum ?? '')) throw new Error(`missing Electron SHA-256 for ${filename}`)
+  const configPath = join(staging, 'electron-builder.json')
+  await writeFile(configPath, JSON.stringify({
+    extends: './electron-builder.yml',
+    electronDownload: { unsafelyDisableChecksums: false, checksums: { [filename]: checksum } }
+  }))
+  return configPath
+}
 let lockOwned = false
 for (const signal of ['SIGINT', 'SIGTERM']) {
   process.on(signal, () => {
@@ -106,7 +120,8 @@ try {
   verifyTargetNativeDependencies()
   await stage()
   run('npm', ['run', 'build'], { ...process.env, RELEASE_ARCH: arch })
-  run('npx', ['electron-builder', '--mac', `--${arch}`, '--publish', 'never'], envForElectronBuilder())
+  const configPath = await writeElectronBuilderConfig()
+  run('npx', ['electron-builder', '--config', configPath, '--mac', `--${arch}`, '--publish', 'never'], envForElectronBuilder())
   validatePackagedNativeModule()
 } catch (error) {
   console.error(`MAC RELEASE BUILD BLOCKED: ${error.message}`)

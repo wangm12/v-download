@@ -432,7 +432,7 @@ Files are written under:
 {downloadDir}/remote-jobs/{jobId}/
 ```
 
-Default `downloadDir` is `~/Downloads`. Only files under that job folder are exposed through `/file`, `/files/:name`, and `/archive`. The rest of the download folder is not readable via this API.
+Default `downloadDir` is `~/Downloads/v-download`. Only files under that job folder are exposed through `/file`, `/files/:name`, and `/archive`. The rest of the download folder is not readable via this API.
 
 ### Retries
 

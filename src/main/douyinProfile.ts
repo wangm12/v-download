@@ -67,7 +67,8 @@ function rowsFromAwemeList(list: Record<string, unknown>[], limit: number): Douy
 async function fetchHtmlProfileExtract(
   secUid: string,
   cookiePath: string | undefined,
-  extractLimit: number
+  extractLimit: number,
+  signal?: AbortSignal
 ): Promise<{
   rows: DouyinProfilePostRow[]
   maxCursor: string | null
@@ -79,8 +80,9 @@ async function fetchHtmlProfileExtract(
   let lastLen = 0
   for (const pageUrl of pageUrls) {
     for (const uaMode of ['mobile', 'desktop'] as const) {
+      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
       try {
-        let html = await fetchDouyinPageHtml(pageUrl, cookiePath, uaMode)
+        let html = await fetchDouyinPageHtml(pageUrl, cookiePath, uaMode, { signal })
         lastLen = html.length
         let source: 'html' | 'chromium' = 'html'
         if (isDouyinAntiBotShell(html)) {
@@ -90,10 +92,12 @@ async function fetchHtmlProfileExtract(
               cookiesFilePath: cookiePath,
               preferredUa: uaMode === 'mobile' ? 'mobile' : 'desktop',
               timeoutMs: profileChromiumTimeoutMs(),
+              signal,
             })
             source = 'chromium'
             lastLen = html.length
           } catch (e) {
+            if ((e instanceof DOMException && e.name === 'AbortError') || signal?.aborted) throw e
             logProfile(`Chromium failed: ${e instanceof Error ? e.message : String(e)}`, secUid)
             continue
           }
@@ -110,6 +114,7 @@ async function fetchHtmlProfileExtract(
           }
         }
       } catch (e) {
+        if ((e instanceof DOMException && e.name === 'AbortError') || signal?.aborted) throw e
         logProfile(`fetch failed (${uaMode}): ${e instanceof Error ? e.message : String(e)}`, secUid)
       }
     }
@@ -296,7 +301,7 @@ export async function listDouyinProfilePosts(options: {
   if (!maxFromCursor && firstPageMode === 'html_only') {
     logProfile('first page: HTML-only (deferred enrich)', secUid)
     const htmlLimit = Math.min(200, Math.max(limit, 80))
-    const htmlExtract = await fetchHtmlProfileExtract(secUid, cookiePath, htmlLimit)
+    const htmlExtract = await fetchHtmlProfileExtract(secUid, cookiePath, htmlLimit, options.signal)
     if (htmlExtract.rows.length > 0) {
       const cursor = htmlExtract.hasMore && htmlExtract.maxCursor ? encodeCursor(htmlExtract.maxCursor) : null
       logProfile(
@@ -341,7 +346,7 @@ export async function listDouyinProfilePosts(options: {
   const shouldHtmlEnrich = !apiMapped || !apiMapped.hasMore || merged.size === 0
   if (shouldHtmlEnrich) {
     const htmlLimit = Math.min(200, Math.max(limit, 80))
-    htmlExtract = await fetchHtmlProfileExtract(secUid, cookiePath, htmlLimit)
+    htmlExtract = await fetchHtmlProfileExtract(secUid, cookiePath, htmlLimit, options.signal)
     let added = 0
     for (const r of htmlExtract.rows) {
       if (!merged.has(r.awemeId)) {

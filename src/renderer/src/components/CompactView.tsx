@@ -2,12 +2,14 @@ import { useCallback, useEffect, useState } from 'react'
 import { ClipboardPaste } from 'lucide-react'
 import { useDownloads } from '@/hooks/useDownloads'
 import { useSettings } from '@/hooks/useSettings'
+import { useThemePreference } from '@/hooks/useThemePreference'
 import { useUrlHandler } from '@/hooks/useUrlHandler'
 import { useKeyboardShortcuts } from '@/hooks/useKeyboardShortcuts'
 import { extractUrlFromClipboard } from '@/utils/youtube'
 import { isPlaylistUrl } from '@/utils/youtube'
 import { noteMetadataFromVideoInfo, withIncludeNote } from '@/utils/noteMetadata'
 import { FormatDialog } from './FormatDialog'
+import { DEFAULT_INCLUDE_NOTE } from './formatDialogPresentation'
 import { DouyinProfilePickerDialog } from './DouyinProfilePickerDialog'
 import { CollectionPickerDialog } from './CollectionPickerDialog'
 import {
@@ -21,6 +23,7 @@ import type { TaskDownloadOverrides } from './taskOverridesPresentation'
 
 export function CompactView() {
   const { t } = useTranslation()
+  useThemePreference()
   const { downloads } = useDownloads()
   const { settings } = useSettings()
   const {
@@ -74,8 +77,10 @@ export function CompactView() {
     await handlePaste()
   }, [handlePaste, submitUrl, urlField])
 
+  const anyModalOpen = showFormatDialog || showDouyinProfilePicker || showCollectionPicker
+
   useKeyboardShortcuts({
-    onPaste: () => {
+    onPaste: anyModalOpen ? undefined : () => {
       void onPasteUrl()
     }
   })
@@ -85,15 +90,22 @@ export function CompactView() {
       _url: string,
       format: string,
       quality: string,
-      includeNote = true,
+      includeNote = DEFAULT_INCLUDE_NOTE,
       overrides?: TaskDownloadOverrides
     ) => {
       if (!window.api) return
       const taskFields = {
         ...(overrides?.outputDir ? { outputDir: overrides.outputDir } : {}),
         ...(overrides?.proxyUrl ? { proxyUrl: overrides.proxyUrl } : {}),
-        ...(overrides?.customHeaders ? { customHeaders: overrides.customHeaders } : {})
+        ...(overrides?.customHeaders ? { customHeaders: overrides.customHeaders } : {}),
+        ...(overrides?.selection ? { selection: overrides.selection } : {}),
+        ...(overrides?.planId ? { planId: overrides.planId } : {}),
+        ...(overrides?.planRevision !== undefined ? { planRevision: overrides.planRevision } : {}),
+        ...(overrides?.filenameTemplate ? { filenameTemplate: overrides.filenameTemplate } : {}),
+        ...(overrides?.includeNote !== undefined ? { includeNote: overrides.includeNote } : {})
       }
+      const effectiveIncludeNote = overrides?.includeNote ?? includeNote
+      let consumeResolver = true
       try {
         if (pendingResolverId && pendingVideoInfo) {
           const imgs = pendingVideoInfo.image_urls
@@ -102,7 +114,7 @@ export function CompactView() {
             (galleryType === 'douyin_gallery' || galleryType === 'xhs_gallery') && Boolean(imgs?.length)
           const imageMetaKey = galleryType === 'xhs_gallery' ? 'xhsImageUrls' : 'douyinImageUrls'
           const noteMeta = noteMetadataFromVideoInfo(pendingVideoInfo)
-          await window.api.promoteInfoResolve({
+          const promoted = await window.api.promoteInfoResolve({
             id: pendingResolverId,
             url: pendingVideoInfo.webpage_url || _url,
             title: pendingVideoInfo.title || 'Download',
@@ -119,16 +131,17 @@ export function CompactView() {
                     ...(pendingVideoInfo.id ? { ytdlpId: pendingVideoInfo.id } : {}),
                     ...noteMeta
                   },
-              includeNote
+              effectiveIncludeNote
             )
           })
+          if (promoted?.error) throw new Error(promoted.error)
         } else if (pendingEntries && pendingEntries.length > 0) {
           const playlistTitle = pendingPlaylistMeta?.title ?? 'Playlist'
           const listUrl = pendingPlaylistMeta?.url ?? ''
           const useNativePlaylist =
             settings.youtubePlaylistMode === 'native' && listUrl && isPlaylistUrl(listUrl)
           if (useNativePlaylist) {
-            await window.api.startDownload({
+            const started = await window.api.startDownload({
               url: listUrl,
               title: playlistTitle,
               format,
@@ -140,12 +153,13 @@ export function CompactView() {
               metadata: withIncludeNote({
                 nativeYoutubePlaylist: true,
                 channel: pendingEntries[0]?.channel ?? ''
-              }, includeNote)
+              }, effectiveIncludeNote)
             })
+            if (started?.error) throw new Error(started.error)
           } else {
             for (let i = 0; i < pendingEntries.length; i++) {
               const entry = pendingEntries[i]
-              await window.api.startDownload({
+              const started = await window.api.startDownload({
                 url: entry.webpage_url || `https://www.youtube.com/watch?v=${entry.id}`,
                 title: entry.title,
                 format,
@@ -158,6 +172,7 @@ export function CompactView() {
                 ...taskFields,
                 metadata: entry.id ? { ytdlpId: entry.id } : undefined
               })
+              if (started?.error) throw new Error(started.error)
             }
           }
         } else {
@@ -169,7 +184,7 @@ export function CompactView() {
             (galleryType === 'douyin_gallery' || galleryType === 'xhs_gallery') && Boolean(imgs?.length)
           const imageMetaKey = galleryType === 'xhs_gallery' ? 'xhsImageUrls' : 'douyinImageUrls'
           const noteMeta = pendingVideoInfo ? noteMetadataFromVideoInfo(pendingVideoInfo) : {}
-          await window.api.startDownload({
+          const started = await window.api.startDownload({
             url: pageUrl,
             title,
             format,
@@ -185,12 +200,16 @@ export function CompactView() {
                     ...(pendingVideoInfo?.id ? { ytdlpId: pendingVideoInfo.id } : {}),
                     ...noteMeta
                   },
-              includeNote
+              effectiveIncludeNote
             )
           })
+          if (started?.error) throw new Error(started.error)
         }
+      } catch (error) {
+        consumeResolver = false
+        throw error
       } finally {
-        clearPending()
+        if (consumeResolver) clearPending({ consumeResolver })
       }
     },
     [clearPending, pendingEntries, pendingPlaylistMeta, pendingResolverId, pendingVideoInfo, settings.youtubePlaylistMode]

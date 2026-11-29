@@ -19,7 +19,7 @@ export function classifyDownloadError(error: unknown, isYoutube: boolean): Downl
   if (/po.?token|provider|missing[_ -]?pot|youtubepot|youtube.*bot|bot.*youtube|confirm you.?re not a bot/i.test(message) && isYoutube) return 'PO_TOKEN_REQUIRED'
   if (/captcha|browser challenge|challenge required|javascript required/i.test(message)) return 'BROWSER_REQUIRED'
   if (/drm|widevine|fairplay|protected content/i.test(message)) return 'DRM_PROTECTED'
-  if (httpStatus === '401' || /auth_required|login required|log in|private video|sign in|authentication (?:required|failed)|unauthori[sz]ed|cookies? (?:are )?(?:required|needed)|fresh cookies/i.test(message)) return 'AUTH_REQUIRED'
+  if (httpStatus === '401' || /auth_required|login (?:is )?required|log in|private video|sign in|authentication (?:is )?(?:required|failed)|unauthori[sz]ed|cookies? (?:are )?(?:required|needed)|fresh cookies/i.test(message)) return 'AUTH_REQUIRED'
   if (httpStatus === '403' || /\bforbidden\b|access denied/i.test(message)) return 'ACCESS_DENIED'
   if (/browser|javascript runtime|client.*required|chrome extension|chrome:\/\/extensions|extension.*reload/i.test(message)) return 'BROWSER_REQUIRED'
   if (/unsupported|no video formats|not available/i.test(message)) return 'UNSUPPORTED'

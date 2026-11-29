@@ -21,10 +21,16 @@ export function beginMediaCapture(taskId: string, pageUrl?: string): MediaCaptur
   const state = downloads.mediaCaptureState(taskId)
   const sourcePage = pageUrl ?? state.pageUrl
   if (typeof sourcePage !== 'string' || sourcePage.length > 8192 || /[\u0000-\u0020\u007f]/.test(sourcePage)) throw new Error('Enter a valid HTTP(S) source page')
-  const parsedPage = new URL(sourcePage)
+  let parsedPage: URL
+  try {
+    parsedPage = new URL(sourcePage)
+  } catch {
+    throw new Error('Enter a valid HTTP(S) source page')
+  }
   if (!/^https?:$/.test(parsedPage.protocol) || parsedPage.username || parsedPage.password) throw new Error('Enter a valid HTTP(S) source page')
   for (const [id, s] of sessions) if (s.taskId === taskId) sessions.delete(id)
-  if (sessions.size >= 64) throw new Error('Too many browser capture sessions. Close another session first.')
+  const activeCount = [...sessions.values()].filter((s) => !s.acceptedInput).length
+  if (activeCount >= 64) throw new Error('Too many browser capture sessions. Close another session first.')
   const command: MediaCaptureCommand = { requestId: randomBytes(24).toString('hex'), pageUrl: parsedPage.href,
     title: state.task.title, planName: state.planName, exactSource: state.exactSource, expiresAt: Date.now() + TTL }
   sessions.set(command.requestId, { command, taskId, outputDir: state.outputDir, taskRevision: state.revision })

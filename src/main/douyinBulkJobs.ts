@@ -18,6 +18,7 @@ interface DouyinBulkJob extends DouyinBulkJobStatus {
 
 const STDERR_TAIL_LIMIT = 4000
 const MAX_RETAINED_FINISHED_JOBS = 128
+const MAX_CONCURRENT_BULK_JOBS = 2
 const jobs = new Map<string, DouyinBulkJob>()
 
 function tailStderr(stderr: string): string {
@@ -37,6 +38,10 @@ export function startDouyinBulkJob(rawUrl: string): { id: string } {
   if (!url) {
     throw new Error('Douyin bulk URL is required')
   }
+  const runningCount = [...jobs.values()].filter((job) => job.state === 'running').length
+  if (runningCount >= MAX_CONCURRENT_BULK_JOBS) {
+    throw new Error('Too many Douyin bulk jobs are already running. Wait for one to finish or cancel it first.')
+  }
 
   const id = randomUUID()
   const startedAt = new Date().toISOString()
@@ -55,26 +60,30 @@ export function startDouyinBulkJob(rawUrl: string): { id: string } {
 
   job.completion = promise
     .then(({ code, stderr }) => {
-      const job = jobs.get(id)
-      if (!job) return
-      job.stderrTail = tailStderr(stderr)
-      if (!job.endedAt) {
-        job.endedAt = new Date().toISOString()
+      const current = jobs.get(id)
+      if (!current) return
+      current.stderrTail = tailStderr(stderr)
+      if (!current.endedAt) {
+        current.endedAt = new Date().toISOString()
       }
-      if (job.state !== 'cancelled') {
-        job.state = code === 0 ? 'completed' : 'failed'
+      if (current.state !== 'cancelled') {
+        current.state = code === 0 ? 'completed' : 'failed'
       }
+      current.cancel = async () => false
+      pruneFinishedJobs()
     })
     .catch((error) => {
-      const job = jobs.get(id)
-      if (!job) return
-      job.stderrTail = tailStderr(error instanceof Error ? error.message : String(error))
-      if (!job.endedAt) {
-        job.endedAt = new Date().toISOString()
+      const current = jobs.get(id)
+      if (!current) return
+      current.stderrTail = tailStderr(error instanceof Error ? error.message : String(error))
+      if (!current.endedAt) {
+        current.endedAt = new Date().toISOString()
       }
-      if (job.state !== 'cancelled') {
-        job.state = 'failed'
+      if (current.state !== 'cancelled') {
+        current.state = 'failed'
       }
+      current.cancel = async () => false
+      pruneFinishedJobs()
     })
     .then(() => undefined)
 

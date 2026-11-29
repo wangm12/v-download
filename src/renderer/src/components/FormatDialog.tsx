@@ -204,11 +204,26 @@ export function FormatDialog({
             {simpleSave ? <div className="py-2">
               <p className="text-sm font-medium">{isTextNote ? t('format.textNote') : t('format.gallery', { site: galleryLabel })}</p>
               <p className="mt-1 text-xs leading-relaxed text-muted-foreground">{isTextNote ? t('format.textNoteHint') : t(galleryCount === 1 ? 'format.galleryCountOne' : 'format.galleryCount', { count: galleryCount })}</p>
-              {isImageGallery && <div className="mt-3 grid grid-cols-4 gap-2">{videoInfo.image_urls!.slice(0, 8).map((src, index) => <div key={index} className="aspect-square overflow-hidden rounded-md bg-control"><ThumbnailImage src={src} referer={pageUrl} /></div>)}</div>}
+              {isImageGallery && <div className="mt-3 grid grid-cols-4 gap-2">{videoInfo.image_urls!.slice(0, 8).map((src, index) => <div key={index} className="aspect-square overflow-hidden rounded-md bg-control"><ThumbnailImage src={src} referer={pageUrl || undefined} /></div>)}</div>}
             </div> : <div role="radiogroup" aria-label={t('format.outputFormat')}>
-              <button type="button" role="radio" aria-checked={!draft.selection.exact} onClick={() => { setSelectedKey(null); setDraft((v) => ({ ...v, selection: reusableSelection(v.selection) })) }} className={`mb-1 min-h-10 w-full rounded-button px-3 py-2 text-left text-[13px] ${!draft.selection.exact ? 'bg-selection font-medium' : 'hover:bg-control'}`}>{t('plans.automatic')}</button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={!draft.selection.exact}
+                tabIndex={!draft.selection.exact ? 0 : -1}
+                onClick={() => { setSelectedKey(null); setDraft((v) => ({ ...v, selection: reusableSelection(v.selection) })) }}
+                onKeyDown={(event) => {
+                  if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.key) || activeFormats.length === 0) return
+                  event.preventDefault()
+                  const nextFormatIdx = event.key === 'ArrowDown' || event.key === 'ArrowRight' ? 0 : activeFormats.length - 1
+                  setSelectedKey(activeFormats[nextFormatIdx].key)
+                  setDraft((v) => ({ ...v, selection: exactFormatSelection(v.selection, activeFormats[nextFormatIdx], videoInfo.webpage_url) }))
+                  ;(event.currentTarget.parentElement?.children[nextFormatIdx + 1] as HTMLElement | undefined)?.focus()
+                }}
+                className={`mb-1 min-h-10 w-full rounded-button px-3 py-2 text-left text-[13px] ${!draft.selection.exact ? 'bg-selection font-medium' : 'hover:bg-control'}`}
+              >{t('plans.automatic')}</button>
               {activeFormats.map((fmt, index) => {
-                const selected = fmt.key === resolvedSelectedKey
+                const selected = Boolean(draft.selection.exact) && fmt.key === resolvedSelectedKey
                 const exact = Boolean(fmt.filesize && fmt.filesize > 0)
                 const size = formatSize(exact ? fmt.filesize : fmt.filesize_approx, !exact && Boolean(fmt.filesize_approx))
                 return <button key={fmt.key} type="button" role="radio" aria-checked={selected} tabIndex={selected ? 0 : -1}
@@ -216,10 +231,20 @@ export function FormatDialog({
                   onClick={() => { setSelectedKey(fmt.key); setDraft((v) => ({ ...v, selection: exactFormatSelection(v.selection, fmt, videoInfo.webpage_url) })) }} onKeyDown={(event) => {
                     if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.key)) return
                     event.preventDefault()
-                    const next = (index + (event.key === 'ArrowDown' || event.key === 'ArrowRight' ? 1 : -1) + activeFormats.length) % activeFormats.length
-                    setSelectedKey(activeFormats[next].key)
-                    setDraft((v) => ({ ...v, selection: exactFormatSelection(v.selection, activeFormats[next], videoInfo.webpage_url) }))
-                    ;(event.currentTarget.parentElement?.children[next] as HTMLElement | undefined)?.focus()
+                    const delta = event.key === 'ArrowDown' || event.key === 'ArrowRight' ? 1 : -1
+                    const total = 1 + activeFormats.length
+                    const currentPos = index + 1
+                    const nextPos = (currentPos + delta + total) % total
+                    if (nextPos === 0) {
+                      setSelectedKey(null)
+                      setDraft((v) => ({ ...v, selection: reusableSelection(v.selection) }))
+                      ;(event.currentTarget.parentElement?.children[0] as HTMLElement | undefined)?.focus()
+                      return
+                    }
+                    const nextFormat = activeFormats[nextPos - 1]
+                    setSelectedKey(nextFormat.key)
+                    setDraft((v) => ({ ...v, selection: exactFormatSelection(v.selection, nextFormat, videoInfo.webpage_url) }))
+                    ;(event.currentTarget.parentElement?.children[nextPos] as HTMLElement | undefined)?.focus()
                   }} className={`mb-1 flex min-h-14 w-full items-center gap-3 rounded-button px-3 py-2 text-left ${selected ? 'bg-selection' : 'hover:bg-control'}`}>
                   <span className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${selected ? 'border-foreground' : 'border-border-strong'}`} aria-hidden>{selected && <span className="h-2 w-2 rounded-full bg-foreground" />}</span>
                   <span className="min-w-0 flex-1"><span className="block text-[13px] font-medium">{t(activeTab === 'audio' ? 'plans.sourceAudio' : 'plans.sourceVideo', { quality: fmt.quality })}</span>

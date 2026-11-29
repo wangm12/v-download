@@ -136,7 +136,9 @@ export function terminateDownloadProcess(proc: ChildProcess, detachedProcessGrou
       finish(false)
       return
     }
+    if (pollTimer) clearTimeout(pollTimer)
     pollTimer = setTimeout(checkFinished, 50)
+    pollTimer.unref?.()
   }
 
   send('SIGTERM')
@@ -145,9 +147,11 @@ export function terminateDownloadProcess(proc: ChildProcess, detachedProcessGrou
       send('SIGKILL')
       killSentAt = Date.now()
       finalTimer = setTimeout(checkFinished, 2000)
+      finalTimer.unref?.()
     }
     checkFinished()
   }, 1500)
+  escalationTimer.unref?.()
   checkFinished()
   return completion
 }

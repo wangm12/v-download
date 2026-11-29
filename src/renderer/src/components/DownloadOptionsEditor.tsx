@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
   allDownloadPlans, EMPTY_DOWNLOAD_PLAN_LIBRARY, reusableSelection,
@@ -89,5 +89,18 @@ export function DownloadOptionsEditor({ value, onChange, settings, showFolder = 
 }
 export function DownloadPlansPreferences({ settings }: { settings: SettingsData }) {
   const [draft, setDraft] = useState(() => initialDownloadDraft(settings))
-  return <DownloadOptionsEditor value={draft} onChange={setDraft} settings={settings} />
+  const touchedRef = useRef(false)
+  useEffect(() => {
+    if (!touchedRef.current) setDraft(initialDownloadDraft(settings))
+  }, [settings])
+  return (
+    <DownloadOptionsEditor
+      value={draft}
+      onChange={(next) => {
+        touchedRef.current = true
+        setDraft(next)
+      }}
+      settings={settings}
+    />
+  )
 }

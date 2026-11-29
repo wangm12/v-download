@@ -1,8 +1,9 @@
-import { createReadStream, statSync, type ReadStream, type Stats } from 'node:fs'
+import { createReadStream, lstatSync, type ReadStream, type Stats } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { ZipFile } from 'yazl'
+import { hasApiAuth } from './apiAuth'
 import {
   archiveResponseHeaders,
   dispatchRemoteApi,
@@ -48,12 +49,13 @@ function readBody(req: IncomingMessage): Promise<string> {
   })
 }
 
-function sendJson(res: ServerResponse, status: number, body: unknown): void {
+function sendJson(res: ServerResponse, status: number, body: unknown, closeConnection = false): void {
   if (res.destroyed || res.writableEnded || res.headersSent) return
   const payload = JSON.stringify(body)
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(payload),
+    ...(closeConnection ? { Connection: 'close' } : {}),
   })
   res.end(payload)
 }
@@ -91,12 +93,12 @@ async function sendDispatch(res: ServerResponse, result: RemoteApiDispatch): Pro
   if (result.type === 'file') {
     let st: Stats
     try {
-      st = statSync(result.path)
+      st = lstatSync(result.path)
     } catch {
       sendJson(res, 410, { error: { code: 'expired', message: 'Job files have expired' } })
       return
     }
-    if (!st.isFile()) {
+    if (!st.isFile() || st.isSymbolicLink()) {
       sendJson(res, 410, { error: { code: 'expired', message: 'Job files have expired' } })
       return
     }
@@ -113,12 +115,12 @@ async function sendDispatch(res: ServerResponse, result: RemoteApiDispatch): Pro
   for (const file of result.files) {
     let st: Stats
     try {
-      st = statSync(file.path)
+      st = lstatSync(file.path)
     } catch {
       sendJson(res, 410, { error: { code: 'expired', message: 'Job files have expired' } })
       return
     }
-    if (!st.isFile()) {
+    if (!st.isFile() || st.isSymbolicLink()) {
       sendJson(res, 410, { error: { code: 'expired', message: 'Job files have expired' } })
       return
     }
@@ -153,7 +155,16 @@ export function createRemoteApiHttpHandler(backend: RemoteJobBackend) {
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     try {
       const url = req.url || '/'
-      const method = req.method || 'GET'
+      const method = (req.method || 'GET').toUpperCase()
+      const pathname = new URL(url, 'http://localhost').pathname
+      const requiresAuthFirst = pathname === '/mcp' || pathname.startsWith('/v1')
+      if (requiresAuthFirst && (method === 'POST' || method === 'PUT' || method === 'PATCH')) {
+        if (!hasApiAuth(req.headers, backend.getToken())) {
+          sendJson(res, 401, { error: { code: 'unauthorized', message: 'Authorization Bearer token required' } }, true)
+          req.destroy()
+          return
+        }
+      }
       let body: unknown
       if (method === 'POST' || method === 'PUT' || method === 'PATCH') {
         const raw = await readBody(req)
@@ -170,7 +181,8 @@ export function createRemoteApiHttpHandler(backend: RemoteJobBackend) {
       await sendDispatch(res, result)
     } catch (err) {
       if (err && typeof err === 'object' && 'code' in err && (err as { code: string }).code === 'payload_too_large') {
-        sendJson(res, 413, { error: { code: 'payload_too_large', message: 'Request body exceeds 64KiB' } })
+        sendJson(res, 413, { error: { code: 'payload_too_large', message: 'Request body exceeds 64KiB' } }, true)
+        req.destroy()
         return
       }
       sendJson(res, 500, { error: { code: 'download_failed', message: 'Internal error' } })

@@ -108,10 +108,12 @@ type ItemListBlob = {
   hasMore: boolean
 }
 
-function pushItemListBlobs(obj: unknown, out: ItemListBlob[]): void {
-  if (obj == null || typeof obj !== 'object') return
+const MAX_PROFILE_WALK_DEPTH = 100
+
+function pushItemListBlobs(obj: unknown, out: ItemListBlob[], depth = 0): void {
+  if (depth > MAX_PROFILE_WALK_DEPTH || obj == null || typeof obj !== 'object') return
   if (Array.isArray(obj)) {
-    for (const el of obj) pushItemListBlobs(el, out)
+    for (const el of obj) pushItemListBlobs(el, out, depth + 1)
     return
   }
   const o = obj as Record<string, unknown>
@@ -130,7 +132,7 @@ function pushItemListBlobs(obj: unknown, out: ItemListBlob[]): void {
       })
     }
   }
-  for (const k of Object.keys(o)) pushItemListBlobs(o[k], out)
+  for (const k of Object.keys(o)) pushItemListBlobs(o[k], out, depth + 1)
 }
 
 function tryParseJsonRoot(html: string, marker: string): Record<string, unknown> | null {

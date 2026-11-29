@@ -1,4 +1,4 @@
-import { existsSync, statSync } from 'node:fs'
+import { existsSync, lstatSync } from 'node:fs'
 import { basename, dirname, join, resolve, sep } from 'node:path'
 import { classifyFailureMessage, type JobError, type JobRecord } from './apiJobsModel'
 
@@ -78,8 +78,13 @@ export function collectOwnedPaths(options: {
     return []
   }
 
-  if (existsSync(jobDir) && statSync(jobDir).isDirectory()) {
-    return [jobDir]
+  try {
+    const st = existsSync(jobDir) ? lstatSync(jobDir) : null
+    if (st && !st.isSymbolicLink() && st.isDirectory()) {
+      return [jobDir]
+    }
+  } catch {
+    /* ignore */
   }
 
   const out: string[] = []

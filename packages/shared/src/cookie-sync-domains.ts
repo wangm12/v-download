@@ -12,6 +12,7 @@ export const COOKIE_SYNC_DOMAINS = [
   '.x.com',
   '.twitter.com',
   '.instagram.com',
+  '.reddit.com',
 ] as const
 
 export type CookieSyncDomain = (typeof COOKIE_SYNC_DOMAINS)[number]

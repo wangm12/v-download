@@ -2,13 +2,15 @@ import { mutateDownloadPlanLibrary, allDownloadPlans, type DownloadPlanMutation 
 import { isAbsolute } from 'path'
 import { validateOutputTemplate } from '../outputTemplateModel'
 import { ipcMain, clipboard, shell, BrowserWindow } from 'electron'
-import { setCookieSyncRequested } from '../localServer'
+import { getLocalServerPort, setCookieSyncRequested } from '../localServer'
 import * as settings from '../settings'
 import type { SettingsSchema } from '../settings'
 import { syncRemoteApiServer } from '../remoteApiServer'
 import { getMcpLogs } from '../remoteMcpModel'
 
-const COOKIE_SYNC_LANDING = 'http://127.0.0.1:18765/cookie-sync-landing'
+function cookieSyncLandingUrl(): string {
+  return `http://127.0.0.1:${getLocalServerPort()}/cookie-sync-landing`
+}
 
 function broadcastSettingsChanged(): void {
   for (const w of BrowserWindow.getAllWindows()) {
@@ -83,12 +85,13 @@ export function registerSettingsHandlers(): void {
 
   ipcMain.handle('request-browser-cookie-sync', async () => {
     setCookieSyncRequested(true)
+    const landingUrl = cookieSyncLandingUrl()
     try {
-      await shell.openExternal(COOKIE_SYNC_LANDING)
+      await shell.openExternal(landingUrl)
       return {
         ok: true,
         openedBrowser: true,
-        landingUrl: COOKIE_SYNC_LANDING,
+        landingUrl,
         message:
           'Opened the sync page in your default browser. If Chrome opened with the V-Download extension, cookies should save in a few seconds.',
       }
@@ -96,8 +99,8 @@ export function registerSettingsHandlers(): void {
       return {
         ok: true,
         openedBrowser: false,
-        landingUrl: COOKIE_SYNC_LANDING,
-        message: `Could not open your browser automatically. Open this URL in Chrome (with the V-Download extension): ${COOKIE_SYNC_LANDING}`,
+        landingUrl,
+        message: `Could not open your browser automatically. Open this URL in Chrome (with the V-Download extension): ${landingUrl}`,
         error: err instanceof Error ? err.message : String(err),
       }
     }

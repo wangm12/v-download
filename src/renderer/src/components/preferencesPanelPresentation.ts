@@ -55,7 +55,7 @@ export function previewOutputPath(options: {
     ? render(options.filenameTemplate)
     : `${render(options.filenameTemplate)}.mp4`
   const folder = options.archiveByAuthor ? render(options.folderNameTemplate).trim() : ''
-  const base = options.downloadDir || '~/Downloads'
+  const base = options.downloadDir || '~/Downloads/v-download'
   return [base, folder, file].filter(Boolean).join('/')
 }
 

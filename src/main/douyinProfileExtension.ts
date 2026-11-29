@@ -16,7 +16,16 @@ interface PendingRequest {
 }
 
 const PROFILE_IMPORT_TIMEOUT_MS = 145_000
+const MAX_PENDING_PROFILE_REQUESTS = 64
 const pending = new Map<string, PendingRequest>()
+
+export function stopDouyinProfileExtension(): void {
+  for (const [requestId, entry] of [...pending.entries()]) {
+    clearTimeout(entry.timer)
+    pending.delete(requestId)
+    entry.resolve(failure('Application is shutting down', 'TIMEOUT'))
+  }
+}
 
 function failure(message: string, code: 'TIMEOUT' | 'LOAD_MORE_FAILED' = 'LOAD_MORE_FAILED'): DouyinProfileListResult {
   return { ok: false, code, message }
@@ -120,7 +129,18 @@ export function beginDouyinProfileExtensionRequest(options: {
       )
     )
   }, PROFILE_IMPORT_TIMEOUT_MS)
+  timer.unref?.()
 
+  while (pending.size >= MAX_PENDING_PROFILE_REQUESTS) {
+    const oldestKey = pending.keys().next().value
+    if (!oldestKey) break
+    const oldest = pending.get(oldestKey)
+    if (oldest) {
+      clearTimeout(oldest.timer)
+      pending.delete(oldestKey)
+      oldest.resolve(failure('Superseded by newer profile request', 'TIMEOUT'))
+    }
+  }
   const entry: PendingRequest = { command, resolve: resolveRequest, timer }
   pending.set(requestId, entry)
 

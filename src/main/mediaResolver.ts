@@ -47,9 +47,9 @@ export function isAdaptiveMediaInput(mediaType: string | undefined, url: string)
 export function sanitizeResolverError(message: string): string {
   return message
     .replace(/(https?:\/\/)[^\s/@]+:[^\s/@]+@/gi, '$1[redacted]@')
-    .replace(/([?&](?:token|sig|signature|key|auth|expires|credential|access_token)=)[^&\s]+/gi, '$1[redacted]')
+    .replace(/([?&](?:token|sig|signature|key|auth|expires|credential|access_token|xsec_token|msToken|X-Bogus|a_bogus|sign)=)[^&\s]+/gi, '$1[redacted]')
     .replace(/(^|\n)\s*(cookie|authorization|proxy-authorization)\s*:\s*[^\n]*/gim, '$1$2: [redacted]')
-    .replace(/(cookie|authorization|proxy-authorization)\s*[=:]\s*(?:bearer\s+)?[^\s,;]+(?:\s+[^\s,;]+)?/gi, '$1=[redacted]')
+    .replace(/\b(cookie|authorization|proxy-authorization)\s*[=:]\s*[^\n;]+/gi, '$1=[redacted]')
 }
 
 const PERSISTED_CREDENTIAL_HEADER = /^(?:cookie|set-cookie|authorization|proxy-authorization|www-authenticate|x-api-key|x-auth-token|x-csrf-token|x-xsrf-token|forwarded|proxy-authenticate)$/i

@@ -1,7 +1,9 @@
 import { existsSync, mkdirSync, readFileSync } from 'fs'
+import { rm, unlink } from 'fs/promises'
 import { join } from 'path'
 import { sanitizeDownloadBasename } from './sanitizeDownloadBasename'
 import { delayWithAbort, fetchWithTimeout, readResponseText, streamResponseToFile } from './httpClient'
+import { assertSafeRemoteUrl } from './securityValidation'
 
 const DESKTOP_UA =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
@@ -47,19 +49,41 @@ export function getLastXhsInfoError(): string {
   return lastGetXhsInfoError
 }
 
+function parseHostname(url: string): string | null {
+  try {
+    const parsed = new URL(url.trim())
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+    return parsed.hostname.toLowerCase()
+  } catch {
+    return null
+  }
+}
+
+function hostMatchesDomain(hostname: string, root: string): boolean {
+  return hostname === root || hostname.endsWith(`.${root}`)
+}
+
 export function isXhsShortUrl(url: string): boolean {
-  return /xhslink\.(?:com|cn)\b/i.test(url)
+  const host = parseHostname(url)
+  return Boolean(host && (hostMatchesDomain(host, 'xhslink.com') || hostMatchesDomain(host, 'xhslink.cn')))
 }
 
 export function isXiaohongshuUrl(url: string): boolean {
-  return /xiaohongshu\.com|xhslink\.(?:com|cn)/i.test(url)
+  const host = parseHostname(url)
+  if (!host) return false
+  return hostMatchesDomain(host, 'xiaohongshu.com') || hostMatchesDomain(host, 'xhslink.com') || hostMatchesDomain(host, 'xhslink.cn')
 }
 
 export function extractNoteId(url: string): string | null {
-  const m = url.match(
-    /xiaohongshu\.com\/(?:explore|discovery\/item|user\/profile\/[a-f0-9]+)\/([a-f0-9]+)/i
-  )
-  return m ? m[1] : null
+  const host = parseHostname(url)
+  if (!host || !hostMatchesDomain(host, 'xiaohongshu.com')) return null
+  try {
+    const pathname = new URL(url.trim()).pathname
+    const m = pathname.match(/^\/(?:explore|discovery\/item|user\/profile\/[a-f0-9]+)\/([a-f0-9]+)/i)
+    return m ? m[1] : null
+  } catch {
+    return null
+  }
 }
 
 export function isXhsNoVideoFormatsError(message: string): boolean {
@@ -102,7 +126,9 @@ function buildXhsCookieHeader(cookiesFilePath?: string): string {
   if (!cookiesFilePath?.trim() || !existsSync(cookiesFilePath.trim())) return ''
   const map: Record<string, string> = {}
   const content = readFileSync(cookiesFilePath.trim(), 'utf-8')
-  for (const line of content.split('\n')) {
+  for (const rawLine of content.split('\n')) {
+    const cleanLine = rawLine.replace(/\r$/, '')
+    const line = cleanLine.startsWith('#HttpOnly_') ? cleanLine.slice('#HttpOnly_'.length) : cleanLine
     if (line.startsWith('#') || !line.trim()) continue
     const parts = line.split('\t')
     if (parts.length >= 7 && /xiaohongshu/i.test(parts[0])) {
@@ -132,15 +158,74 @@ async function resolveShortUrl(url: string, options?: XiaohongshuFetchOptions): 
   return res.url
 }
 
-function parseInitialState(html: string): Record<string, unknown> | null {
-  const m = html.match(/window\.__INITIAL_STATE__\s*=\s*({.+?})<\/script>/s)
-  if (!m) return null
-  const raw = m[1].replace(/:undefined\b/g, ':null').replace(/,undefined\b/g, ',null')
-  try {
-    return JSON.parse(raw) as Record<string, unknown>
-  } catch {
-    return null
+function replaceUndefinedOutsideStrings(raw: string): string {
+  let out = ''
+  let inString = false
+  let escaped = false
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!
+    if (inString) {
+      out += ch
+      if (escaped) escaped = false
+      else if (ch === '\\') escaped = true
+      else if (ch === '"') inString = false
+      continue
+    }
+    if (ch === '"') {
+      inString = true
+      out += ch
+      continue
+    }
+    if (
+      raw.startsWith('undefined', i) &&
+      !/[A-Za-z0-9_$]/.test(raw[i - 1] ?? '') &&
+      !/[A-Za-z0-9_$]/.test(raw[i + 9] ?? '')
+    ) {
+      out += 'null'
+      i += 8
+      continue
+    }
+    out += ch
   }
+  return out
+}
+
+function parseInitialState(html: string): Record<string, unknown> | null {
+  const marker = /window\.__INITIAL_STATE__\s*=\s*/.exec(html)
+  if (!marker) return null
+  let pos = marker.index + marker[0].length
+  if (html[pos] !== '{') return null
+  let depth = 0
+  let inString = false
+  let quote = ''
+  let escaped = false
+  for (; pos < html.length; pos++) {
+    const ch = html[pos]!
+    if (inString) {
+      if (escaped) escaped = false
+      else if (ch === '\\') escaped = true
+      else if (ch === quote) inString = false
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      inString = true
+      quote = ch
+      continue
+    }
+    if (ch === '{') depth += 1
+    else if (ch === '}') {
+      depth -= 1
+      if (depth === 0) {
+        const raw = replaceUndefinedOutsideStrings(html.slice(marker.index + marker[0].length, pos + 1))
+        try {
+          return JSON.parse(raw) as Record<string, unknown>
+        } catch {
+          return null
+        }
+      }
+    }
+  }
+  return null
 }
 
 function findNoteInState(
@@ -393,11 +478,10 @@ export async function downloadXiaohongshuImageGallery(
   mkdirSync(subDir, { recursive: true })
 
   const cookieHeader = buildXhsCookieHeader(cookiesFilePath)
-  const headers = {
+  const baseHeaders = {
     'User-Agent': DESKTOP_UA,
     Referer: 'https://www.xiaohongshu.com/',
     'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-    ...(cookieHeader ? { Cookie: cookieHeader } : {}),
   } as Record<string, string>
 
   const n = imageUrls.length
@@ -421,6 +505,13 @@ export async function downloadXiaohongshuImageGallery(
         if (idx >= n) break
         const url = imageUrls[idx]
         const i = idx + 1
+        const safe = await assertSafeRemoteUrl(url)
+        if (!safe) {
+          throw new Error(`Image ${i} blocked: unsafe URL`)
+        }
+        const host = safe.url.hostname.toLowerCase()
+        const sendCookie = cookieHeader && (hostMatchesDomain(host, 'xiaohongshu.com') || hostMatchesDomain(host, 'xhscdn.com'))
+        const headers = sendCookie ? { ...baseHeaders, Cookie: cookieHeader } : baseHeaders
         const ext = extFromImageUrl(url)
         const dest = join(subDir, `${String(i).padStart(3, '0')}.${ext}`)
         const res = await fetchWith429Backoff(url, {
@@ -438,6 +529,7 @@ export async function downloadXiaohongshuImageGallery(
           maxBytes: 128 * 1024 * 1024,
         })
         if (bytes < 64) {
+          await unlink(dest).catch(() => undefined)
           throw new Error(`Image ${i} response too small`)
         }
         bump()
@@ -452,7 +544,10 @@ export async function downloadXiaohongshuImageGallery(
   const pool = Math.min(GALLERY_IMAGE_PARALLEL, n)
   try {
     await Promise.allSettled(Array.from({ length: pool }, () => worker()))
-    if (failure !== undefined) throw failure
+    if (failure !== undefined) {
+      await rm(subDir, { recursive: true, force: true }).catch(() => undefined)
+      throw failure
+    }
     throwIfXhsAborted(options?.signal)
   } finally {
     options?.signal?.removeEventListener('abort', abortFromParent)

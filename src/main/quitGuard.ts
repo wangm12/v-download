@@ -17,7 +17,8 @@ export function quitDialogCopy(language: AppLanguage): {
 export function shouldWarnBeforeQuit(input: {
   warnBeforeQuit: boolean
   statuses: string[]
+  hasActiveTranscodes?: boolean
 }): boolean {
   if (!input.warnBeforeQuit) return false
-  return input.statuses.some((status) => ACTIVE_QUIT_STATUSES.has(status))
+  return Boolean(input.hasActiveTranscodes) || input.statuses.some((status) => ACTIVE_QUIT_STATUSES.has(status))
 }

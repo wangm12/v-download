@@ -1,12 +1,12 @@
-import { timingSafeEqual } from 'node:crypto'
+import { createHash, timingSafeEqual } from 'node:crypto'
 
 export function extractBearerToken(
   headers: Record<string, string | string[] | undefined> | undefined,
 ): string {
   const authorization = headers?.authorization
   const value = Array.isArray(authorization) ? authorization[0] : authorization
-  if (typeof value === 'string' && value.startsWith('Bearer ')) {
-    return value.slice('Bearer '.length)
+  if (typeof value === 'string' && value.slice(0, 7).toLowerCase() === 'bearer ') {
+    return value.slice(7).trim()
   }
   return ''
 }
@@ -18,7 +18,8 @@ export function hasApiAuth(
   if (!expected) return false
   const provided = extractBearerToken(headers)
   if (!provided) return false
-  const a = Buffer.from(provided)
-  const b = Buffer.from(expected)
-  return a.length === b.length && timingSafeEqual(a, b)
+  // Fixed-length SHA-256 digests avoid leaking the expected token length via timing.
+  const a = createHash('sha256').update(provided).digest()
+  const b = createHash('sha256').update(expected).digest()
+  return timingSafeEqual(a, b)
 }

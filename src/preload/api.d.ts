@@ -25,7 +25,7 @@ export interface EngineStatus {
   canUpdate: boolean
 }
 
-export type NativeAuthSite = 'youtube' | 'douyin' | 'tiktok' | 'bilibili' | 'xiaohongshu' | 'x'
+export type NativeAuthSite = 'youtube' | 'douyin' | 'tiktok' | 'bilibili' | 'xiaohongshu' | 'x' | 'reddit'
 
 export type TranscodePresetId = 'mp3' | 'aac' | 'opus' | 'flac' | 'wav' | 'mp4' | 'h265' | 'vp9'
 
@@ -100,6 +100,7 @@ export interface WindowApi {
   getEntryThumbnail: (pageUrl: string) => Promise<{ data?: string; error?: string }>
   openExternalUrl: (url: string) => Promise<{ ok?: boolean; error?: string }>
   fetchThumbnailDataUrl: (url: string, referer?: string) => Promise<{ data?: string; error?: string }>
+  repairTaskThumbnail: (taskId: string) => Promise<{ data?: string; error?: string }>
   startDownload: (options: StartDownloadOptions) => Promise<{ data?: unknown; error?: string; outcome?: QueueAdmissionOutcome; notice?: QueueNotice }>
   cancelDownload: (id: string) => Promise<{ cancelled: boolean }>
   pauseDownload: (id: string) => Promise<{ paused: boolean }>

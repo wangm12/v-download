@@ -10,6 +10,7 @@ import { fetchRemoteThumbnailDataUrl } from '../thumbnailFetch'
 import { listPlaylistEntries } from '../playlistList'
 import { resolveMediaCandidates, mediaTypeForCandidate } from '../mediaResolver'
 import { LOCAL_SERVER_PORT, getLocalServerPort } from '../localServer'
+import { sanitizeHttpHeaderRecord, sanitizeHttpReferer } from '../securityValidation'
 import { beginDouyinProfileExtensionRequest } from '../douyinProfileExtension'
 import { openUrlInConfiguredBrowser } from '../openUrlInBrowser'
 import { getTranscodePreset, type TranscodePresetId } from '../transcodeModel'
@@ -23,6 +24,40 @@ import type { MediaSourceContext } from '@v-download/shared'
 
 const profileListAbortControllers = new Map<string, AbortController>()
 const mediaInspectionControllers = new Map<string, AbortController>()
+const entryThumbInFlight = new Map<string, Promise<string | null>>()
+const entryThumbQueue: Array<() => void> = []
+let activeEntryThumbFetches = 0
+const MAX_CONCURRENT_ENTRY_THUMBS = 3
+
+function runEntryThumbnailWithLimit(pageUrl: string): Promise<string | null> {
+  const existing = entryThumbInFlight.get(pageUrl)
+  if (existing) return existing
+  const promise = new Promise<string | null>((resolve) => {
+    const start = () => {
+      activeEntryThumbFetches += 1
+      const cookiesPath = settings.getCookiesPath()
+      const ytdlpPath = settings.get('ytdlpPath')
+      ytdlp.fetchThumbnailForPageUrl(pageUrl, cookiesPath || undefined, ytdlpPath)
+        .then((res) => resolve(res || null))
+        .catch(() => resolve(null))
+        .finally(() => {
+          activeEntryThumbFetches -= 1
+          if (entryThumbInFlight.get(pageUrl) === promise) entryThumbInFlight.delete(pageUrl)
+          const next = entryThumbQueue.shift()
+          if (next) next()
+        })
+    }
+    if (activeEntryThumbFetches < MAX_CONCURRENT_ENTRY_THUMBS) {
+      start()
+    } else if (entryThumbQueue.length < 64) {
+      entryThumbQueue.push(start)
+    } else {
+      resolve(null)
+    }
+  })
+  entryThumbInFlight.set(pageUrl, promise)
+  return promise
+}
 
 function isHttpUrl(value: unknown): value is string {
   if (typeof value !== 'string' || value.trim().length === 0 || value.length > 8192) return false
@@ -91,7 +126,19 @@ export function registerDownloadHandlers(): void {
       if (!options || typeof options.url !== 'string' || !ytdlp.isValidDownloadUrl(options.url)) {
         return { error: 'Invalid URL' }
       }
-      const admitted = downloadManager.createInfoResolveTask(options)
+      const cleanReferer = options.referer !== undefined ? sanitizeHttpReferer(options.referer) : undefined
+      if (options.referer !== undefined && options.referer.trim() && !cleanReferer) {
+        return { error: 'Invalid referer' }
+      }
+      const cleanHeaders = options.customHeaders !== undefined ? sanitizeHttpHeaderRecord(options.customHeaders) : undefined
+      if (options.customHeaders !== undefined && Object.keys(options.customHeaders).length > 0 && !cleanHeaders) {
+        return { error: 'Invalid custom headers' }
+      }
+      const admitted = downloadManager.createInfoResolveTask({
+        ...options,
+        referer: cleanReferer,
+        customHeaders: cleanHeaders
+      })
       let task = admitted.task
       if (admitted.outcome === 'created') {
         infoResolutionManager.enqueueInfoResolve(task.id)
@@ -161,7 +208,19 @@ export function registerDownloadHandlers(): void {
       if (payload.url !== undefined && !ytdlp.isValidDownloadUrl(payload.url)) {
         return { error: 'Invalid URL' }
       }
-      const task = infoResolutionManager.promoteInfoResolve(payload.id, payload)
+      const cleanReferer = payload.referer !== undefined ? sanitizeHttpReferer(payload.referer) : undefined
+      if (payload.referer !== undefined && payload.referer.trim() && !cleanReferer) {
+        return { error: 'Invalid referer' }
+      }
+      const cleanHeaders = payload.customHeaders !== undefined ? sanitizeHttpHeaderRecord(payload.customHeaders) : undefined
+      if (payload.customHeaders !== undefined && Object.keys(payload.customHeaders).length > 0 && !cleanHeaders) {
+        return { error: 'Invalid custom headers' }
+      }
+      const task = infoResolutionManager.promoteInfoResolve(payload.id, {
+        ...payload,
+        referer: cleanReferer,
+        customHeaders: cleanHeaders
+      })
       return task ? { data: task } : { error: 'Resolver task is no longer available' }
     } catch (err) {
       return { error: err instanceof Error ? err.message : String(err) }
@@ -183,9 +242,7 @@ export function registerDownloadHandlers(): void {
       if (!isHttpUrl(pageUrl) || !ytdlp.isValidDownloadUrl(pageUrl)) {
         return { error: 'Invalid URL' }
       }
-      const cookiesPath = settings.getCookiesPath()
-      const ytdlpPath = settings.get('ytdlpPath')
-      const data = await ytdlp.fetchThumbnailForPageUrl(pageUrl, cookiesPath || undefined, ytdlpPath)
+      const data = await runEntryThumbnailWithLimit(pageUrl.trim())
       if (!data) return { error: 'No thumbnail' }
       return { data }
     } catch (err) {
@@ -212,8 +269,11 @@ export function registerDownloadHandlers(): void {
     async (_event, url: string, referer?: string) => {
       try {
         if (!isHttpUrl(url)) return { error: 'Invalid thumbnail URL' }
-        if (referer !== undefined && !isHttpUrl(referer)) return { error: 'Invalid thumbnail referer' }
-        const data = await fetchRemoteThumbnailDataUrl(url, referer)
+        const normalizedReferer = typeof referer === 'string' && referer.trim() ? referer.trim() : undefined
+        if (normalizedReferer !== undefined && !isHttpUrl(normalizedReferer)) {
+          return { error: 'Invalid thumbnail referer' }
+        }
+        const data = await fetchRemoteThumbnailDataUrl(url, normalizedReferer)
         if (!data) return { error: 'Thumbnail fetch failed' }
         return { data }
       } catch (err) {
@@ -221,6 +281,17 @@ export function registerDownloadHandlers(): void {
       }
     }
   )
+
+  ipcMain.handle('repair-task-thumbnail', async (_event, taskId: unknown) => {
+    try {
+      if (typeof taskId !== 'string' || !taskId.trim()) return { error: 'Invalid task ID' }
+      const data = await downloadManager.repairTaskThumbnail(taskId.trim())
+      if (!data) return { error: 'Thumbnail unavailable' }
+      return { data }
+    } catch (err) {
+      return { error: err instanceof Error ? err.message : String(err) }
+    }
+  })
 
   ipcMain.handle('start-download', async (_event, options: DownloadSelectionRequest & {
     url: string
@@ -246,10 +317,20 @@ export function registerDownloadHandlers(): void {
       if (!options || typeof options.url !== 'string' || !ytdlp.isValidDownloadUrl(options.url)) {
         return { error: 'Invalid URL' }
       }
+      const cleanReferer = options.referer !== undefined ? sanitizeHttpReferer(options.referer) : undefined
+      if (options.referer !== undefined && options.referer.trim() && !cleanReferer) {
+        return { error: 'Invalid referer' }
+      }
+      const cleanHeaders = options.customHeaders !== undefined ? sanitizeHttpHeaderRecord(options.customHeaders) : undefined
+      if (options.customHeaders !== undefined && Object.keys(options.customHeaders).length > 0 && !cleanHeaders) {
+        return { error: 'Invalid custom headers' }
+      }
       const candidates = resolveMediaCandidates((options.candidates || []).filter((c) => typeof c?.url === 'string') as Array<{ url: string } & Record<string, unknown>>)
       const selected = candidates[0]
       const admitted = downloadManager.addTaskAdmitted({
         ...options,
+        referer: cleanReferer,
+        customHeaders: cleanHeaders,
         mediaType: options.mediaType || (selected ? mediaTypeForCandidate(selected) : undefined),
         metadata: {
           ...(options.metadata || {}),
@@ -291,7 +372,7 @@ export function registerDownloadHandlers(): void {
             profileUrl: String(payload?.profileUrl ?? '').trim(),
             existingAwemeIds: payload?.existingAwemeIds,
           })
-          const bridgeUrl = `http://127.0.0.1:${LOCAL_SERVER_PORT}/douyin-profile-import-landing?requestId=${encodeURIComponent(extensionRequest.requestId)}`
+          const bridgeUrl = `http://127.0.0.1:${getLocalServerPort()}/douyin-profile-import-landing?requestId=${encodeURIComponent(extensionRequest.requestId)}`
 
           const opened = await openUrlInConfiguredBrowser(bridgeUrl)
           if (!opened.ok) {
@@ -337,7 +418,9 @@ export function registerDownloadHandlers(): void {
           },
         }
       } finally {
-        if (abortKey) profileListAbortControllers.delete(abortKey)
+        if (abortKey && ac && profileListAbortControllers.get(abortKey) === ac) {
+          profileListAbortControllers.delete(abortKey)
+        }
       }
     }
   )
@@ -376,6 +459,10 @@ export function registerDownloadHandlers(): void {
           .map((t) => {
             const url = String(t?.url ?? '').trim()
             if (!url || !ytdlp.isValidDownloadUrl(url)) return null
+            const cleanReferer = t.referer !== undefined ? sanitizeHttpReferer(t.referer) : undefined
+            if (t.referer !== undefined && t.referer.trim() && !cleanReferer) return null
+            const cleanHeaders = t.customHeaders !== undefined ? sanitizeHttpHeaderRecord(t.customHeaders) : undefined
+            if (t.customHeaders !== undefined && Object.keys(t.customHeaders).length > 0 && !cleanHeaders) return null
             return {
               url,
               title: (t.title && t.title.trim()) || 'Download',
@@ -383,6 +470,8 @@ export function registerDownloadHandlers(): void {
               quality: t.quality ?? defaultQ,
               selection: t.selection, entryIndex: t.entryIndex, planId: t.planId, planRevision: t.planRevision,
               includeNote: t.includeNote, outputDir: t.outputDir, filenameTemplate: t.filenameTemplate,
+              referer: cleanReferer,
+              customHeaders: cleanHeaders,
               thumbnail: t.thumbnail,
               duration: t.duration,
               playlistId: t.playlistId,
@@ -448,13 +537,17 @@ export function registerDownloadHandlers(): void {
     return { ok: true }
   })
 
-  ipcMain.handle('delete-tasks-with-files', async (_event, ids: string[]) => {
-    const result = await downloadManager.deleteTasksWithFiles(ids)
+  ipcMain.handle('delete-tasks-with-files', async (_event, ids: unknown) => {
+    if (!Array.isArray(ids)) return { ok: false, removed: 0 }
+    const cleanIds = ids.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+    const result = await downloadManager.deleteTasksWithFiles(cleanIds)
     return { ok: true, ...result }
   })
 
-  ipcMain.handle('delete-tasks', async (_event, ids: string[]) => {
-    const result = await downloadManager.deleteTasks(ids)
+  ipcMain.handle('delete-tasks', async (_event, ids: unknown) => {
+    if (!Array.isArray(ids)) return { ok: false, removed: 0 }
+    const cleanIds = ids.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+    const result = await downloadManager.deleteTasks(cleanIds)
     return { ok: true, ...result }
   })
 

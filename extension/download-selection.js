@@ -13,6 +13,7 @@ exports.selectionFormatFilter = selectionFormatFilter;
 exports.selectionFormatSelector = selectionFormatSelector;
 exports.mutateDownloadPlanLibrary = mutateDownloadPlanLibrary;
 exports.canonicalVideoCodec = canonicalVideoCodec;
+exports.effectiveVideoHeight = effectiveVideoHeight;
 exports.sourceVideoMatches = sourceVideoMatches;
 exports.audioLanguageMatches = audioLanguageMatches;
 const object = (v) => {
@@ -105,8 +106,8 @@ function reusableSelection(selection) {
     return policy;
 }
 exports.BUILTIN_DOWNLOAD_PLANS = [
-    { id: 'builtin:archive', name: 'Original archive', revision: 1, selection: defaultDownloadSelection('best'), includeNote: true },
-    { id: 'builtin:compatible', name: 'Compatible MP4', revision: 1, selection: { ...defaultDownloadSelection(1080), output: 'mp4', postprocess: 'h264-mp4' }, includeNote: true },
+    { id: 'builtin:archive', name: 'Original archive', revision: 2, selection: defaultDownloadSelection('best'), includeNote: false },
+    { id: 'builtin:compatible', name: 'Compatible MP4', revision: 2, selection: { ...defaultDownloadSelection(1080), output: 'mp4', postprocess: 'h264-mp4' }, includeNote: false },
     { id: 'builtin:audio', name: 'Audio only', revision: 1, selection: { ...defaultDownloadSelection('best'), target: 'audio', output: 'mp3', audioBitrate: 192 }, includeNote: false }
 ];
 exports.EMPTY_DOWNLOAD_PLAN_LIBRARY = { version: 1, defaultId: null, custom: [] };
@@ -144,27 +145,35 @@ function readDownloadPlanLibrary(value) {
 function allDownloadPlans(library) {
     return [...exports.BUILTIN_DOWNLOAD_PLANS, ...library.custom].map((p) => readDownloadPlan(p));
 }
+function videoNonHeightFilter(s) {
+    // Missing provider codec facts may be verified from the downloaded stream before publication.
+    // Known incompatible codecs still fail this filter; sourceVideoMatches remains strict.
+    const codec = { any: '', h264: '[vcodec~=?"^(avc|h264)"]', hevc: '[vcodec~=?"^(hev|hvc|hevc|h265)"]', vp9: '[vcodec~=?"^(vp9|vp09)"]', av1: '[vcodec~=?"^(av01|av1)"]' }[s.videoCodec];
+    return codec +
+        (s.maxFps ? `[fps<=?${s.maxFps}]` : '') +
+        (s.dynamicRange === 'sdr' ? '[dynamic_range=SDR]' : s.dynamicRange === 'hdr' ? '[dynamic_range!=SDR][dynamic_range!=none]' : '');
+}
 /** Match a source format without baking provider IDs into a reusable policy. */
 function selectionFormatFilter(s, kind) {
     if (kind === 'audio')
         return s.audioLanguage ? `[language~="(?i)^${languagePattern(s.audioLanguage)}(?:-|$)"]` : '';
-    // Missing provider codec facts may be verified from the downloaded stream before publication.
-    // Known incompatible codecs still fail this filter; sourceVideoMatches remains strict.
-    const codec = { any: '', h264: '[vcodec~=?"^(avc|h264)"]', hevc: '[vcodec~=?"^(hev|hvc|hevc|h265)"]', vp9: '[vcodec~=?"^(vp9|vp09)"]', av1: '[vcodec~=?"^(av01|av1)"]' }[s.videoCodec];
-    return (s.maxHeight === 'best' ? '' : `[height<=?${s.maxHeight}]`) + codec +
-        (s.maxFps ? `[fps<=?${s.maxFps}]` : '') +
-        (s.dynamicRange === 'sdr' ? '[dynamic_range=SDR]' : s.dynamicRange === 'hdr' ? '[dynamic_range!=SDR][dynamic_range!=none]' : '');
+    return (s.maxHeight === 'best' ? '' : `[height<=?${s.maxHeight}]`) + videoNonHeightFilter(s);
 }
 function selectionFormatSelector(selection) {
     const s = readDownloadSelection(selection);
-    const audio = `ba${selectionFormatFilter(s, 'audio')}`;
+    const audioFilter = selectionFormatFilter(s, 'audio');
+    const audio = `ba${audioFilter}`;
     const exactId = (id) => `all[format_id="${id}"]`;
     if (s.exact)
         return exactId(s.exact.formatId) + (s.exact.kind === 'video' ? `+${s.exact.audioFormatId ? exactId(s.exact.audioFormatId) : audio}` : '');
     if (s.target === 'audio')
-        return `${audio}/b${selectionFormatFilter(s, 'audio')}`;
-    const video = selectionFormatFilter(s, 'video');
-    return `bv${video}+${audio}/b${video}${selectionFormatFilter(s, 'audio')}`;
+        return `${audio}/b${audioFilter}`;
+    const rest = videoNonHeightFilter(s);
+    if (s.maxHeight === 'best')
+        return `bv${rest}+${audio}/b${rest}${audioFilter}`;
+    const portrait = `[aspect_ratio<1][width<=${s.maxHeight}]${rest}`;
+    const landscape = `[height<=?${s.maxHeight}]${rest}`;
+    return `bv${portrait}+${audio}/bv${landscape}+${audio}/b${portrait}${audioFilter}/b${landscape}${audioFilter}`;
 }
 function mutateDownloadPlanLibrary(library, mutation) {
     const next = readDownloadPlanLibrary(library);
@@ -206,8 +215,17 @@ function canonicalVideoCodec(value) {
         return 'av1';
     return 'unknown';
 }
+const positiveDimension = (value) => typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
+function effectiveVideoHeight(facts) {
+    const height = positiveDimension(facts.height);
+    if (height === undefined)
+        return undefined;
+    const width = positiveDimension(facts.width);
+    return width !== undefined ? Math.min(width, height) : height;
+}
 function sourceVideoMatches(selection, facts) {
-    return (selection.maxHeight === 'best' || (facts.height !== undefined && facts.height <= selection.maxHeight)) &&
+    const effectiveHeight = effectiveVideoHeight(facts);
+    return (selection.maxHeight === 'best' || (effectiveHeight !== undefined && effectiveHeight <= selection.maxHeight)) &&
         (selection.videoCodec === 'any' || canonicalVideoCodec(facts.codec) === selection.videoCodec) &&
         (selection.maxFps === undefined || (facts.fps !== undefined && facts.fps <= selection.maxFps + 0.01)) &&
         (selection.dynamicRange === 'any' || facts.dynamicRange === selection.dynamicRange);

@@ -107,7 +107,7 @@ function jsonToPlaylistRow(
   playlistChannel?: string
 ): PlaylistEntryRow {
   const thumbnails = json.thumbnails as Array<{ url: string }> | undefined
-  const rawThumb = thumbnails?.[0]?.url ?? (json.thumbnail as string) ?? ''
+  const rawThumb = (typeof json.thumbnail === 'string' && json.thumbnail) || thumbnails?.[thumbnails.length - 1]?.url || thumbnails?.[0]?.url || ''
   const channel = String(
     json.channel ?? json.uploader ?? json.playlist_uploader ?? playlistChannel ?? ''
   )
@@ -137,13 +137,12 @@ export async function listPlaylistEntries(
     '--dump-json',
     '--flat-playlist',
     '--no-download',
-    '--no-warnings',
-    '--no-check-certificate'
+    '--no-warnings'
   ]
 
   addYtdlpCookieArgs(url, args, cookiesPath)
   appendYoutubeYtdlpArgs(url, args, await youtubeProviderOptions(url))
-  args.push(url)
+  args.push('--', url)
 
   const result = await new Promise<PlaylistListResult>((resolve, reject) => {
     const proc = spawnManagedProcess(path, args, {
@@ -166,6 +165,7 @@ export async function listPlaylistEntries(
     const timeout = setTimeout(() => {
       stopProcess(new Error(`yt-dlp playlist listing timed out after ${Math.round(PLAYLIST_LIST_TIMEOUT_MS / 1000)} seconds`))
     }, PLAYLIST_LIST_TIMEOUT_MS)
+    timeout.unref?.()
 
     const appendBounded = (current: string, currentBytes: number, chunk: Buffer, maxBytes: number) => {
       const available = Math.max(0, maxBytes - currentBytes)

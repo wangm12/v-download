@@ -42,6 +42,17 @@ interface ActiveAuthWindow {
 const KEYCHAIN_ACCOUNT = 'v-download'
 const keychainCache = new Map<NativeAuthSite, StoredAuth | null>()
 const activeWindows = new Map<NativeAuthSite, ActiveAuthWindow>()
+const siteGeneration = new Map<NativeAuthSite, number>()
+
+function currentSiteGeneration(site: NativeAuthSite): number {
+  return siteGeneration.get(site) ?? 0
+}
+
+function bumpSiteGeneration(site: NativeAuthSite): number {
+  const next = currentSiteGeneration(site) + 1
+  siteGeneration.set(site, next)
+  return next
+}
 
 function serviceName(site: NativeAuthSite): string {
   return `v-download.native-auth.${site}`
@@ -154,27 +165,6 @@ function writeKeychain(site: NativeAuthSite, cookies: NativeCookie[]): StoredAut
     writePrivateFile(file, Buffer.from(json, 'utf8'))
   }
 
-  if (process.platform === 'darwin' && isCanonicalUserDataProfile()) {
-    try {
-      execFileSync(
-        '/usr/bin/security',
-        [
-          'add-generic-password',
-          '-a',
-          KEYCHAIN_ACCOUNT,
-          '-s',
-          serviceName(site),
-          '-w',
-          json,
-          '-U'
-        ],
-        { stdio: ['ignore', 'ignore', 'pipe'] }
-      )
-    } catch {
-      /* ignore */
-    }
-  }
-
   keychainCache.set(site, stored)
   return stored
 }
@@ -210,6 +200,8 @@ export function nativeAuthPageUrl(site: NativeAuthSite): string {
       return 'https://www.xiaohongshu.com/'
     case 'x':
       return 'https://x.com/i/flow/login'
+    case 'reddit':
+      return 'https://www.reddit.com/login/'
   }
 }
 
@@ -240,6 +232,7 @@ export function beginNativeAuth(site: NativeAuthSite, emit: (event: NativeAuthEv
     return { ok: true }
   }
 
+  const captureGen = currentSiteGeneration(site)
   const authSession = session.fromPartition(`persist:v-download-native-auth-${site}`)
   const window = new BrowserWindow({
     width: 1060,
@@ -255,6 +248,17 @@ export function beginNativeAuth(site: NativeAuthSite, emit: (event: NativeAuthEv
       sandbox: true
     }
   })
+  window.webContents.setWindowOpenHandler(({ url }) => {
+    try {
+      const parsed = new URL(url)
+      if (parsed.protocol === 'https:') {
+        void window.loadURL(parsed.toString()).catch(() => undefined)
+      }
+    } catch {
+      /* ignore invalid popup URL */
+    }
+    return { action: 'deny' }
+  })
   const active: ActiveAuthWindow = { window, capturing: false }
   activeWindows.set(site, active)
 
@@ -265,6 +269,7 @@ export function beginNativeAuth(site: NativeAuthSite, emit: (event: NativeAuthEv
       const cookies = (await authSession.cookies.get({}))
         .map(sanitizeNativeCookie)
         .filter((cookie): cookie is NativeCookie => cookie !== null)
+      if (currentSiteGeneration(site) !== captureGen) return
       if (cookies.length === 0) {
         emit({ type: 'error', site, message: 'No cookies were found. Finish signing in, then close the login window.' })
       } else {
@@ -273,9 +278,11 @@ export function beginNativeAuth(site: NativeAuthSite, emit: (event: NativeAuthEv
         emit({ type: 'saved', site, account: accountStatus(site, stored) })
       }
     } catch (err) {
-      emit({ type: 'error', site, message: err instanceof Error ? err.message : String(err) })
+      if (currentSiteGeneration(site) === captureGen) {
+        emit({ type: 'error', site, message: err instanceof Error ? err.message : String(err) })
+      }
     } finally {
-      activeWindows.delete(site)
+      if (activeWindows.get(site) === active) activeWindows.delete(site)
       if (!window.isDestroyed()) window.destroy()
     }
   }
@@ -298,6 +305,12 @@ export function beginNativeAuth(site: NativeAuthSite, emit: (event: NativeAuthEv
 }
 
 export function clearNativeAuth(site: NativeAuthSite): { ok: boolean; error?: string } {
+  bumpSiteGeneration(site)
+  const existing = activeWindows.get(site)
+  if (existing) {
+    activeWindows.delete(site)
+    if (!existing.window.isDestroyed()) existing.window.destroy()
+  }
   const file = authDataPath(site)
   try {
     if (existsSync(file)) unlinkSync(file)
@@ -317,6 +330,12 @@ export function clearNativeAuth(site: NativeAuthSite): { ok: boolean; error?: st
   }
   keychainCache.set(site, null)
   deleteCookieFile(site)
+  try {
+    const authSession = session.fromPartition(`persist:v-download-native-auth-${site}`)
+    void authSession.clearStorageData().catch(() => undefined)
+  } catch {
+    /* ignore if app not ready */
+  }
   return { ok: true }
 }
 

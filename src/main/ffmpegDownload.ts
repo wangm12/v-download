@@ -216,7 +216,7 @@ export async function probeAdaptiveVideoStreams(options: {
   const args = ['-v', 'error', '-rw_timeout', String(HTTP_READ_IDLE_TIMEOUT_US),
     '-headers', headersToFfmpegArg(directMediaHeaders(options.referer, options.customHeaders))]
   if (options.proxyUrl?.trim()) args.push('-http_proxy', options.proxyUrl.trim())
-  args.push('-show_entries', 'stream=index,codec_type,codec_name,height,bit_rate,avg_frame_rate,r_frame_rate,color_transfer:stream_tags=language:program=program_id:program_stream=index,codec_type,codec_name,height,bit_rate,avg_frame_rate,r_frame_rate,color_transfer', '-of', 'json', options.url)
+  args.push('-show_entries', 'stream=index,codec_type,codec_name,width,height,bit_rate,avg_frame_rate,r_frame_rate,color_transfer:stream_tags=language:program=program_id:program_stream=index,codec_type,codec_name,width,height,bit_rate,avg_frame_rate,r_frame_rate,color_transfer', '-of', 'json', '-i', options.url)
   const probe = await probeMediaMetadata(ffprobeExecutable(settings.get('ffmpegPath')), args, {
     stdio: ['ignore', 'pipe', 'pipe'], env: buildSpawnEnv(), detached: process.platform !== 'win32'
   }, options.signal)
@@ -265,7 +265,7 @@ export function downloadDirectMediaWithFfmpeg(options: FfmpegDirectDownloadOptio
   }
 
   if (isHls) {
-    args.push('-protocol_whitelist', 'file,http,https,tcp,tls,crypto,udp')
+    args.push('-protocol_whitelist', 'http,https,tcp,tls,crypto')
   }
 
   const resolvedProxy = (proxyUrl ?? '').trim()
@@ -445,39 +445,12 @@ export function shouldTryStreamThumbnail(mediaType: string | undefined, url: str
   return isFfmpegDirectMediaEligible(mediaType, url)
 }
 
-/**
- * One JPEG frame (~2s into the stream) as a data URL for UI `<img src>`.
- * Uses the same HTTP headers as direct-media download.
- */
-export async function extractStreamThumbnailAsDataUrl(opts: {
-  url: string
-  mediaType?: string
-  referer?: string
-  customHeaders?: Record<string, string>
+async function runFfmpegFrameExtract(
+  ffmpegPath: string,
+  args: string[],
+  outPath: string,
   signal?: AbortSignal
-}): Promise<string | null> {
-  if (opts.signal?.aborted) return null
-  const ffmpegPath = settings.get('ffmpegPath')
-  if (!ffmpegPath) return null
-
-  const { url, mediaType, referer, customHeaders } = opts
-  const isHls = mediaType === 'hls' || /\.m3u8(\?|#|$)/i.test(url)
-
-  const dir = join(tmpdir(), 'v-download', 'thumb-extract')
-  if (!existsSync(dir)) {
-    mkdirSync(dir, { recursive: true })
-  }
-  const outPath = join(dir, `thumb-${randomBytes(8).toString('hex')}.jpg`)
-
-  const headerMap = directMediaHeaders(referer, customHeaders)
-  const headersArg = headersToFfmpegArg(headerMap)
-
-  const args: string[] = ['-hide_banner', '-loglevel', 'error', '-y']
-  if (isHls) {
-    args.push('-protocol_whitelist', 'file,http,https,tcp,tls,crypto,udp')
-  }
-  args.push('-headers', headersArg, '-ss', '2', '-an', '-i', url, '-frames:v', '1', '-vf', 'scale=320:-2', '-q:v', '5', outPath)
-
+): Promise<Buffer | null> {
   const proc = spawnManagedProcess(ffmpegPath, args, {
     stdio: 'ignore',
     env: buildSpawnEnv(),
@@ -494,14 +467,15 @@ export async function extractStreamThumbnailAsDataUrl(opts: {
       timedOut = true
       stopProcess()
     }
-    opts.signal?.addEventListener('abort', onAbort, { once: true })
+    signal?.addEventListener('abort', onAbort, { once: true })
     const t = setTimeout(() => {
       timedOut = true
       stopProcess()
     }, THUMB_EXTRACT_TIMEOUT_MS)
+    t.unref?.()
     proc.on('close', async (c) => {
       clearTimeout(t)
-      opts.signal?.removeEventListener('abort', onAbort)
+      signal?.removeEventListener('abort', onAbort)
       if (termination && !(await termination)) {
         console.warn('[ffmpeg] thumbnail process group remained visible after SIGKILL escalation')
       }
@@ -509,7 +483,7 @@ export async function extractStreamThumbnailAsDataUrl(opts: {
     })
     // Spawn failures also emit `close`; keep cleanup tied to that event.
     proc.on('error', () => {})
-    if (opts.signal?.aborted) onAbort()
+    if (signal?.aborted) onAbort()
   })
 
   if (code !== 0) {
@@ -521,11 +495,113 @@ export async function extractStreamThumbnailAsDataUrl(opts: {
     const buf = await readFile(outPath)
     await unlink(outPath).catch(() => {})
     if (buf.length < 800) return null
-    const dataUrl = `data:image/jpeg;base64,${buf.toString('base64')}`
-    if (dataUrl.length > MAX_THUMB_DATA_URL_LENGTH) return null
-    return dataUrl
+    return buf
   } catch {
     await unlink(outPath).catch(() => {})
     return null
   }
+}
+
+/** Extract a single JPEG frame from a local video file without network protocols. */
+export async function extractLocalVideoThumbnailBuffer(
+  filePath: string,
+  signal?: AbortSignal
+): Promise<Buffer | null> {
+  if (!filePath || signal?.aborted) return null
+  const ffmpegPath = settings.get('ffmpegPath')
+  if (!ffmpegPath) return null
+
+  const dir = join(tmpdir(), 'v-download', 'thumb-extract')
+  if (!existsSync(dir)) {
+    mkdirSync(dir, { recursive: true })
+  }
+
+  for (const seekSeconds of ['1', '0']) {
+    if (signal?.aborted) return null
+    const outPath = join(dir, `thumb-${randomBytes(8).toString('hex')}.jpg`)
+    const args = [
+      '-hide_banner', '-loglevel', 'error', '-y',
+      '-protocol_whitelist', 'file',
+      '-ss', seekSeconds,
+      '-an',
+      '-i', filePath,
+      '-frames:v', '1',
+      '-vf', 'scale=480:-2',
+      '-q:v', '4',
+      outPath
+    ]
+    const buf = await runFfmpegFrameExtract(ffmpegPath, args, outPath, signal)
+    if (buf) return buf
+  }
+  return null
+}
+
+/**
+ * One JPEG frame (~2s into the stream) as a raw buffer for thumbnail caching.
+ * Uses the same HTTP headers as direct-media download.
+ */
+export async function extractStreamThumbnailBuffer(opts: {
+  url: string
+  mediaType?: string
+  referer?: string
+  customHeaders?: Record<string, string>
+  proxyUrl?: string
+  signal?: AbortSignal
+}): Promise<Buffer | null> {
+  if (opts.signal?.aborted) return null
+  const ffmpegPath = settings.get('ffmpegPath')
+  if (!ffmpegPath) return null
+
+  const { url, mediaType, referer, customHeaders, proxyUrl } = opts
+  const isHls = mediaType === 'hls' || /\.m3u8(\?|#|$)/i.test(url)
+
+  const dir = join(tmpdir(), 'v-download', 'thumb-extract')
+  if (!existsSync(dir)) {
+    mkdirSync(dir, { recursive: true })
+  }
+  const outPath = join(dir, `thumb-${randomBytes(8).toString('hex')}.jpg`)
+
+  const headerMap = directMediaHeaders(referer, customHeaders)
+  const headersArg = headersToFfmpegArg(headerMap)
+
+  const args: string[] = ['-hide_banner', '-loglevel', 'error', '-y']
+  if (isHls) {
+    args.push('-protocol_whitelist', 'http,https,tcp,tls,crypto')
+  }
+  const resolvedProxy = (proxyUrl ?? settings.get('proxyUrl') ?? '').trim()
+  if (resolvedProxy) {
+    args.push('-http_proxy', resolvedProxy)
+  }
+  args.push(
+    '-rw_timeout', String(HTTP_READ_IDLE_TIMEOUT_US),
+    '-headers', headersArg,
+    '-ss', '2',
+    '-an',
+    '-i', url,
+    '-frames:v', '1',
+    '-vf', 'scale=480:-2',
+    '-q:v', '4',
+    outPath
+  )
+
+  return runFfmpegFrameExtract(ffmpegPath, args, outPath, opts.signal)
+}
+
+/**
+ * One JPEG frame (~2s into the stream) as a data URL for UI `<img src>`.
+ * Uses the same HTTP headers as direct-media download.
+ */
+export async function extractStreamThumbnailAsDataUrl(opts: {
+  url: string
+  mediaType?: string
+  referer?: string
+  customHeaders?: Record<string, string>
+  proxyUrl?: string
+  signal?: AbortSignal
+}): Promise<string | null> {
+  const buf = await extractStreamThumbnailBuffer(opts)
+  if (!buf) return null
+  const dataUrl = `data:image/jpeg;base64,${buf.toString('base64')}`
+  if (dataUrl.length > MAX_THUMB_DATA_URL_LENGTH) return null
+  return dataUrl
 }

@@ -2,8 +2,9 @@
  * Live Douyin cookies from the configured browser profile (yt-dlp extraction),
  * with extension-sync Netscape fallback.
  */
+import { app } from 'electron'
 import type { ChildProcess } from 'child_process'
-import { existsSync, readFileSync, statSync } from 'fs'
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'fs'
 import { dirname, join } from 'path'
 import { tmpdir } from 'os'
 import { fileURLToPath } from 'url'
@@ -157,6 +158,7 @@ async function spawnExtractScript(browser: string): Promise<PlaywrightCookie[]> 
       termination = terminateDownloadProcess(proc, true)
     }
     const timer = setTimeout(() => fail(new Error(`Cookie extraction timed out after ${COOKIE_EXTRACT_TIMEOUT_MS}ms`)), COOKIE_EXTRACT_TIMEOUT_MS)
+    timer.unref?.()
     const finish = async (code: number | null) => {
       if (settled) return
       settled = true
@@ -227,7 +229,18 @@ async function extractCookiesViaYtdlpCli(browser: string): Promise<PlaywrightCoo
   const ytdlpPath = getYtdlpPath(settings.get('ytdlpPath'))
   if (!ytdlpPath || !existsSync(ytdlpPath)) return []
 
-  const tempCookieFile = join(tmpdir(), `vdl-cookies-${Date.now()}-${Math.random().toString(36).slice(2)}.txt`)
+  const cookieTmpDir = (() => {
+    try {
+      return join(app.getPath('userData'), 'tmp')
+    } catch {
+      return join(tmpdir(), 'v-download', 'tmp')
+    }
+  })()
+  if (!existsSync(cookieTmpDir)) {
+    mkdirSync(cookieTmpDir, { recursive: true, mode: 0o700 })
+  }
+  const tempCookieFile = join(cookieTmpDir, `vdl-cookies-${Date.now()}-${Math.random().toString(36).slice(2)}.txt`)
+  writeFileSync(tempCookieFile, '', { mode: 0o600 })
   try {
     await new Promise<void>((resolve, reject) => {
       const proc = spawnManagedProcess(
@@ -249,6 +262,7 @@ async function extractCookiesViaYtdlpCli(browser: string): Promise<PlaywrightCoo
         () => fail(new Error(`yt-dlp cookie export timed out after ${COOKIE_EXTRACT_TIMEOUT_MS}ms`)),
         COOKIE_EXTRACT_TIMEOUT_MS
       )
+      timer.unref?.()
       activeCookieProcesses.set(proc, {
         stop: () => fail(new Error('yt-dlp cookie export stopped during application shutdown')),
         done

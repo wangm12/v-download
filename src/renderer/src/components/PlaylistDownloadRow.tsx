@@ -71,13 +71,14 @@ export const PlaylistDownloadRow = memo(function PlaylistDownloadRow({
         {d.thumbnail ? (
           <ThumbnailImage
             src={d.thumbnail}
-            referer={d.url}
+            referer={d.url || undefined}
+            taskId={d.id}
             alt=""
-            className="h-9 w-14 rounded object-cover"
-            placeholderClassName="h-9 w-14 rounded bg-control"
+            className="h-9 w-14 shrink-0 rounded object-cover"
+            placeholderClassName="h-9 w-14 shrink-0 rounded bg-control"
           />
         ) : (
-          <span className="h-9 w-14 rounded bg-control" aria-hidden />
+          <span className="h-9 w-14 shrink-0 rounded bg-control" aria-hidden />
         )}
         {d.status === 'complete' && (
           <CircleCheckBig className="w-4 h-4 text-foreground flex-shrink-0" aria-hidden />

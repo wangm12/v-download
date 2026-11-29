@@ -17,7 +17,7 @@ const BROWSER_NAME_RE = /^[a-zA-Z0-9_.\-: ]+$/
 export function resolvedCookiesBrowser(): string {
   const raw = settings.get('cookiesFromBrowser')
   const s = typeof raw === 'string' ? raw.trim() : ''
-  if (!s || s.length > 120) return 'chrome'
+  if (!s || s.length > 120 || s.startsWith('-') || s.includes('..')) return 'chrome'
   if (!BROWSER_NAME_RE.test(s)) return 'chrome'
   return s
 }

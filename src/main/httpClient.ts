@@ -54,7 +54,20 @@ export function delayWithAbort(ms: number, signal?: AbortSignal | null): Promise
   })
 }
 
-function dispatcherForProxy(proxyUrl: string): ProxyAgent {
+export function redactProxyUrl(proxyUrl: string): string {
+  try {
+    const u = new URL(proxyUrl)
+    if (u.username || u.password) {
+      u.username = u.username ? '***' : ''
+      u.password = u.password ? '***' : ''
+    }
+    return u.toString()
+  } catch {
+    return proxyUrl.replace(/:\/\/[^/@]+@/, '://***:***@')
+  }
+}
+
+export function dispatcherForProxy(proxyUrl: string): ProxyAgent {
   const existing = proxyDispatchers.get(proxyUrl)
   if (existing) {
     proxyDispatchers.delete(proxyUrl)
@@ -101,7 +114,7 @@ async function fetchWithOptionalProxy(
     } as NonNullable<Parameters<typeof undiciFetch>[1]>)) as unknown as Response
   } catch (error) {
     console.warn(
-      `[http] proxied fetch failed via ${resolved}:`,
+      `[http] proxied fetch failed via ${redactProxyUrl(resolved)}:`,
       error instanceof Error ? error.message : error
     )
     throw error
@@ -251,8 +264,10 @@ export async function readResponseBytes(
     return result
   }
 
+  const consumePromise = consume()
+  consumePromise.catch(() => undefined)
   try {
-    return await Promise.race([consume(), timeout, aborted])
+    return await Promise.race([consumePromise, timeout, aborted])
   } finally {
     if (timer) clearTimeout(timer)
     signal?.removeEventListener('abort', abort)

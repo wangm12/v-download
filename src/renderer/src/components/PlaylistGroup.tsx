@@ -1,4 +1,4 @@
-import { memo, useState } from 'react'
+import { memo, useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
   ChevronDown,
@@ -38,6 +38,7 @@ interface PlaylistGroupProps {
   onSelectPlaylist: (id: string, modifiers?: SelectionModifiers) => void
   viewState: PlaylistViewState
   onViewStateChange: (playlistId: string, state: PlaylistViewState) => void
+  onDeleteDialogOpenChange?: (open: boolean) => void
 }
 
 export const PlaylistGroup = memo(function PlaylistGroup({
@@ -47,7 +48,8 @@ export const PlaylistGroup = memo(function PlaylistGroup({
   onSelectDownload,
   onSelectPlaylist,
   viewState,
-  onViewStateChange
+  onViewStateChange,
+  onDeleteDialogOpenChange
 }: PlaylistGroupProps) {
   const { t } = useTranslation()
   const actions = useDownloadActions()
@@ -57,6 +59,11 @@ export const PlaylistGroup = memo(function PlaylistGroup({
   const updateViewState = (patch: Partial<PlaylistViewState>) =>
     onViewStateChange(playlist.id, { ...viewState, ...patch })
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false)
+  useEffect(() => {
+    if (!deleteDialogOpen) return
+    onDeleteDialogOpenChange?.(true)
+    return () => onDeleteDialogOpenChange?.(false)
+  }, [deleteDialogOpen, onDeleteDialogOpenChange])
   const visibleDownloads = showAll
     ? downloads
     : downloads.slice(0, COLLECTION_VISIBLE_LIMIT)
@@ -200,10 +207,11 @@ export const PlaylistGroup = memo(function PlaylistGroup({
                   <ThumbnailImage
                     key={d.id}
                     src={d.thumbnail}
-                    referer={d.url}
+                    referer={d.url || undefined}
+                    taskId={d.id}
                     alt=""
-                    className="h-9 w-12 rounded object-cover"
-                    placeholderClassName="h-9 w-12 rounded bg-control"
+                    className="h-9 w-12 shrink-0 rounded object-cover"
+                    placeholderClassName="h-9 w-12 shrink-0 rounded bg-control"
                   />
                 ))}
                 {overflowCount > 0 && (
@@ -246,7 +254,7 @@ export const PlaylistGroup = memo(function PlaylistGroup({
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation()
-                      resumableItems.forEach((d) => actions.retry(d.id))
+                      actions.retryMany(resumableItems.map((d) => d.id))
                     }}
                     className="p-1 rounded text-muted-foreground hover:text-foreground hover:bg-control transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus"
                     aria-label={t('queue.resumeAll')}
@@ -265,12 +273,11 @@ export const PlaylistGroup = memo(function PlaylistGroup({
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation()
-                      downloads
-                        .filter(
-                          (d) =>
-                            d.status === 'downloading' || d.status === 'queued'
-                        )
-                        .forEach((d) => actions.pause(d.id))
+                      actions.pauseMany(
+                        downloads
+                          .filter((d) => d.status === 'downloading' || d.status === 'queued')
+                          .map((d) => d.id)
+                      )
                     }}
                     className="p-1 rounded text-muted-foreground hover:text-foreground hover:bg-control transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus"
                     aria-label={t('queue.pauseAllShort')}
@@ -279,7 +286,16 @@ export const PlaylistGroup = memo(function PlaylistGroup({
                   </button>
                 </HoverHintWrap>
               )}
-              <ActionMenu actions={[{ label: t('queue.removePlaylist'), icon: <Trash2 className="h-4 w-4" />, onSelect: () => setDeleteDialogOpen(true), destructive: true }]} />
+              <ActionMenu
+                actions={[
+                  {
+                    label: t('queue.removePlaylist'),
+                    icon: <Trash2 className="h-4 w-4" />,
+                    onSelect: () => setDeleteDialogOpen(true),
+                    destructive: true
+                  }
+                ]}
+              />
             </div>
             {hasMoreItems && (
               <button

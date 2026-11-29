@@ -9,6 +9,7 @@ import { mapBrowserToPlaywrightLaunch, resolvedCookiesBrowser } from './cookiesB
 import { cacheProfileAwemeItems } from './douyinProfileAwemeCache'
 import { awemeItemToProfileRow, extractProfilePostsFromHtml } from './douyinProfileHtml'
 import type { DouyinProfilePostRow } from './douyinProfileTypes'
+import { delayWithAbort } from './httpClient'
 
 const DESKTOP_UA =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
@@ -17,9 +18,23 @@ const DEFAULT_WAIT_MS = 45_000
 const DEFAULT_MAX_SCROLLS = 36
 const DEFAULT_IDLE_ROUNDS = 4
 const LOAD_URL_TIMEOUT_MS = 35_000
+const activeRecoveryBrowsers = new Set<Browser>()
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms))
+export async function stopDouyinProfileRecoveryBrowsers(): Promise<void> {
+  await Promise.allSettled(
+    [...activeRecoveryBrowsers].map(async (browser) => {
+      try {
+        await browser.close()
+      } catch {
+        /* ignore */
+      }
+    })
+  )
+  activeRecoveryBrowsers.clear()
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return delayWithAbort(ms, signal)
 }
 
 export interface BrowserRecoveryOptions {
@@ -82,15 +97,20 @@ export async function collectProfilePostsViaBrowserRecovery(
   let browser: Browser | null = null
 
   const closeBrowser = async () => {
+    const current = browser
+    browser = null
+    if (!current) return
+    activeRecoveryBrowsers.delete(current)
     try {
-      if (browser) await browser.close()
+      await current.close()
     } catch {
       /* ignore */
-    } finally {
-      browser = null
     }
   }
 
+  if (signal?.aborted) {
+    throw new Error('Request cancelled')
+  }
   const onAbort = () => {
     void closeBrowser()
   }
@@ -123,6 +143,11 @@ export async function collectProfilePostsViaBrowserRecovery(
       headless: false,
       args: ['--disable-blink-features=AutomationControlled', '--disable-dev-shm-usage'],
     })
+    activeRecoveryBrowsers.add(browser)
+    if (signal?.aborted) {
+      await closeBrowser()
+      throw new Error('Request cancelled')
+    }
 
     const cookies = await readDouyinCookiesFromBrowser(cookiesFilePath)
     const context = await browser.newContext({
@@ -185,7 +210,7 @@ export async function collectProfilePostsViaBrowserRecovery(
       }
       ingestHtml(await page.content().catch(() => ''))
       if (merged.size > 0) break
-      await sleep(1000)
+      await sleep(1000, signal)
     }
 
     for (let round = 0; round < maxScrolls; round++) {
@@ -196,7 +221,7 @@ export async function collectProfilePostsViaBrowserRecovery(
       }
 
       await page.evaluate(() => globalThis.scrollBy(0, 3800)).catch(() => {})
-      await sleep(900)
+      await sleep(900, signal)
       const added = ingestHtml(await page.content().catch(() => ''))
       const newBeyond = countNewBeyondExisting()
 

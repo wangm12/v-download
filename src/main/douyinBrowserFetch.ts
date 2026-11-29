@@ -148,6 +148,7 @@ function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T>
   if (!signal) return promise
   if (signal.aborted) return Promise.reject(createAbortError())
 
+  promise.catch(() => undefined)
   let onAbort: (() => void) | undefined
   const abortPromise = new Promise<T>((_, reject) => {
     onAbort = () => reject(createAbortError())
@@ -159,9 +160,11 @@ function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T>
 }
 
 function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  promise.catch(() => undefined)
   let timer: ReturnType<typeof setTimeout> | undefined
   const timeout = new Promise<T>((_, reject) => {
     timer = setTimeout(() => reject(new Error(message)), Math.max(1, timeoutMs))
+    timer.unref?.()
   })
   return Promise.race([promise, timeout]).finally(() => {
     if (timer) clearTimeout(timer)
@@ -172,7 +175,10 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string)
 function netscapeToPlaywrightCookies(absPath: string): PwCookie[] {
   if (!existsSync(absPath)) return []
   const out: PwCookie[] = []
-  for (const line of readFileSync(absPath, 'utf-8').split('\n')) {
+  for (const rawLine of readFileSync(absPath, 'utf-8').split('\n')) {
+    const cleanLine = rawLine.replace(/\r$/, '')
+    const isHttpOnly = cleanLine.startsWith('#HttpOnly_')
+    const line = isHttpOnly ? cleanLine.slice('#HttpOnly_'.length) : cleanLine
     if (!line.trim() || line.startsWith('#')) continue
     const p = line.split('\t')
     if (p.length < 7) continue
@@ -181,12 +187,12 @@ function netscapeToPlaywrightCookies(absPath: string): PwCookie[] {
     const exp = parseInt(expiresStr, 10)
     const secure = secureStr === 'TRUE'
     out.push({
-      name,
+      name: name.trim(),
       value,
       domain: domain.trim(),
       path: path?.trim() || '/',
       expires: exp > 0 ? exp : -1,
-      httpOnly: false,
+      httpOnly: isHttpOnly,
       secure,
       sameSite: 'Lax',
     })
@@ -198,21 +204,24 @@ async function applyNetscapeCookiesToSession(ses: Electron.Session, cookiePath: 
   const abs = resolve(cookiePath.trim())
   if (!existsSync(abs)) return
   const content = readFileSync(abs, 'utf-8')
-  for (const line of content.split('\n')) {
+  for (const rawLine of content.split('\n')) {
+    const cleanLine = rawLine.replace(/\r$/, '')
+    const isHttpOnly = cleanLine.startsWith('#HttpOnly_')
+    const line = isHttpOnly ? cleanLine.slice('#HttpOnly_'.length) : cleanLine
     if (line.startsWith('#') || !line.trim()) continue
     const parts = line.split('\t')
     if (parts.length < 7 || !/douyin/i.test(parts[0])) continue
     const domainRaw = parts[0].trim()
-    const path = parts[2] || '/'
+    const path = parts[2]?.trim() || '/'
     const secure = parts[3] === 'TRUE'
     const exp = Number(parts[4])
-    const name = parts[5]
+    const name = parts[5]?.trim()
     const value = parts[6]
     if (!name) continue
     if (Number.isFinite(exp) && exp > 0 && exp < Date.now() / 1000) continue
     const domain = domainRaw.startsWith('.') ? domainRaw : `.${domainRaw}`
     const host = domain.startsWith('.') ? domain.slice(1) : domain
-    const url = secure ? `https://${host}` : `https://${host}`
+    const url = `https://${host}`
     try {
       await ses.cookies.set({
         url,
@@ -220,6 +229,7 @@ async function applyNetscapeCookiesToSession(ses: Electron.Session, cookiePath: 
         value,
         domain,
         path,
+        httpOnly: isHttpOnly,
         secure,
         expirationDate: Number.isFinite(exp) && exp > 0 ? exp : undefined,
       })
@@ -279,6 +289,30 @@ function useCloakBrowserEngine(): boolean {
   return process.env.V_DOWNLOAD_CLOAKBROWSER === '1' || settings.get('douyinUseCloakBrowser') === true
 }
 
+const activeCloakContexts = new Set<BrowserContext>()
+const activeHydrateWindows = new Set<BrowserWindow>()
+
+export async function stopDouyinBrowserFetches(): Promise<void> {
+  for (const win of [...activeHydrateWindows]) {
+    try {
+      if (!win.isDestroyed()) win.destroy()
+    } catch {
+      /* ignore */
+    }
+  }
+  activeHydrateWindows.clear()
+  await Promise.allSettled(
+    [...activeCloakContexts].map(async (ctx) => {
+      try {
+        await ctx.close()
+      } catch {
+        /* ignore */
+      }
+    })
+  )
+  activeCloakContexts.clear()
+}
+
 async function fetchDouyinHtmlWithCloakBrowser(
   pageUrl: string,
   options?: {
@@ -290,15 +324,10 @@ async function fetchDouyinHtmlWithCloakBrowser(
 ): Promise<string> {
   const initialTimeout = options?.timeoutMs ?? 52_000
   const started = Date.now()
-  let deadline = started + initialTimeout
+  const deadline = started + Math.min(initialTimeout, MAX_WALL_MS)
   const pref = options?.preferredUa ?? 'auto'
   const ua = pickChromiumUa(pageUrl, pref)
   const isMobile = ua === MOBILE_UA
-
-  const bumpDeadline = () => {
-    const bump = Date.now() + 30_000
-    deadline = Math.min(started + MAX_WALL_MS, Math.max(deadline, bump))
-  }
 
   let ctx: BrowserContext | null = null
   try {
@@ -313,6 +342,7 @@ async function fetchDouyinHtmlWithCloakBrowser(
       )
     }
 
+    throwIfAborted(options?.signal)
     const userDataDir = join(app.getPath('userData'), 'cloak-douyin-profile')
     ctx = await launchPersistentContext({
       userDataDir,
@@ -321,6 +351,8 @@ async function fetchDouyinHtmlWithCloakBrowser(
       userAgent: ua,
       viewport: isMobile ? { width: 390, height: 844 } : { width: 1280, height: 800 },
     })
+    activeCloakContexts.add(ctx)
+    throwIfAborted(options?.signal)
 
     if (options?.cookiesFilePath?.trim()) {
       const abs = resolve(options.cookiesFilePath.trim())
@@ -344,12 +376,14 @@ async function fetchDouyinHtmlWithCloakBrowser(
       }),
       options?.signal
     )
-    bumpDeadline()
 
     while (Date.now() < deadline) {
+      throwIfAborted(options?.signal)
       await sleepWithAbort(450, options?.signal)
-      bumpDeadline()
-      const html = await raceWithAbort(page.content(), options?.signal)
+      const html = await raceWithAbort(
+        withTimeout(page.content(), 5_000, 'CloakBrowser page.content timed out'),
+        options?.signal
+      )
       if (htmlLooksHydrated(html)) {
         console.log(`[douyin] CloakBrowser got hydrated HTML (${html.length} bytes) for ${pageUrl}`)
         return html
@@ -366,6 +400,7 @@ async function fetchDouyinHtmlWithCloakBrowser(
     throw new Error('Timed out waiting for Douyin page to hydrate in CloakBrowser')
   } finally {
     if (ctx) {
+      activeCloakContexts.delete(ctx)
       try {
         await ctx.close()
       } catch {
@@ -421,80 +456,111 @@ async function fetchDouyinHtmlWithElectronChromium(
 
   const ses = session.fromPartition(SESSION_PARTITION)
   ensureDouyinHydrateCaptchaBlocked(ses)
-  await ses.setUserAgent(ua)
 
-  if (options?.cookiesFilePath?.trim()) {
-    await applyNetscapeCookiesToSession(ses, options.cookiesFilePath)
-  }
-
-  const win = new BrowserWindow({
-    show: false,
-    skipTaskbar: true,
-    x: -3000,
-    y: -3000,
-    width: 1280,
-    height: 800,
-    enableLargerThanScreen: true,
-    focusable: false,
-    webPreferences: {
-      session: ses,
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: true,
-      /** Keep the hidden page composited so Douyin's anti-bot hydration scripts run reliably on macOS. */
-      offscreen: false,
-    },
-  })
-
-  win.webContents.setAudioMuted(true)
-  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
-
+  let win: BrowserWindow | null = null
   const captured = options?.capturedCdnUrls
   let captureActive = true
-  const onCdnResponse = (details: Electron.OnCompletedListenerDetails) => {
-    if (!captureActive) return
-    if (details.statusCode !== 200 && details.statusCode !== 206) return
-    if (!isLikelyDouyinVideoCdnUrl(details.url)) return
-    if (!captured || captured.includes(details.url)) return
-    captured.push(details.url)
-    console.log(`[douyin] Chromium captured CDN url (${captured.length}): ${details.url.slice(0, 96)}…`)
-  }
-  ses.webRequest.onCompleted({ urls: ['<all_urls>'] }, onCdnResponse)
-
-  const blockAppNavigation = (event: Electron.Event, url: string) => {
-    if (isDouyinAppDeepLink(url)) {
-      event.preventDefault()
-      bumpDeadline()
-      console.log(`[douyin] Blocked Douyin app deep link: ${url.slice(0, 96)}…`)
-    }
-  }
-
-  const onDidFinishLoad = () => bumpDeadline()
-  const onDidStopLoading = () => bumpDeadline()
-  win.webContents.on('will-navigate', blockAppNavigation)
-  win.webContents.on('will-redirect', blockAppNavigation)
-  win.webContents.on('did-finish-load', onDidFinishLoad)
-  win.webContents.on('did-stop-loading', onDidStopLoading)
+  let blockAppNavigation: ((event: Electron.Event, url: string) => void) | null = null
+  let onDidFinishLoad: (() => void) | null = null
+  let onDidStopLoading: (() => void) | null = null
 
   const destroy = () => {
     captureActive = false
     try {
-      win.webContents.removeListener('will-navigate', blockAppNavigation)
-      win.webContents.removeListener('will-redirect', blockAppNavigation)
-      win.webContents.removeListener('did-finish-load', onDidFinishLoad)
-      win.webContents.removeListener('did-stop-loading', onDidStopLoading)
+      ses.webRequest.onCompleted(null)
     } catch {
       /* ignore */
     }
-    try {
-      if (!win.isDestroyed()) win.destroy()
-    } catch {
-      /* ignore */
+    if (win) {
+      activeHydrateWindows.delete(win)
+      try {
+        if (blockAppNavigation) {
+          win.webContents.removeListener('will-navigate', blockAppNavigation)
+          win.webContents.removeListener('will-redirect', blockAppNavigation)
+        }
+        if (onDidFinishLoad) win.webContents.removeListener('did-finish-load', onDidFinishLoad)
+        if (onDidStopLoading) win.webContents.removeListener('did-stop-loading', onDidStopLoading)
+      } catch {
+        /* ignore */
+      }
+      try {
+        if (!win.isDestroyed()) win.destroy()
+      } catch {
+        /* ignore */
+      }
     }
   }
 
   try {
     throwIfAborted(options?.signal)
+    await ses.setUserAgent(ua)
+    throwIfAborted(options?.signal)
+
+    if (options?.cookiesFilePath?.trim()) {
+      await applyNetscapeCookiesToSession(ses, options.cookiesFilePath)
+    }
+    throwIfAborted(options?.signal)
+
+    win = new BrowserWindow({
+      show: false,
+      skipTaskbar: true,
+      x: -3000,
+      y: -3000,
+      width: 1280,
+      height: 800,
+      enableLargerThanScreen: true,
+      focusable: false,
+      webPreferences: {
+        session: ses,
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        /** Keep the hidden page composited so Douyin's anti-bot hydration scripts run reliably on macOS. */
+        offscreen: false,
+      },
+    })
+    activeHydrateWindows.add(win)
+
+    win.webContents.setAudioMuted(true)
+    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+
+    const onCdnResponse = (details: Electron.OnCompletedListenerDetails) => {
+      if (!captureActive) return
+      if (details.statusCode !== 200 && details.statusCode !== 206) return
+      if (!isLikelyDouyinVideoCdnUrl(details.url)) return
+      if (!captured || captured.includes(details.url)) return
+      captured.push(details.url)
+      console.log(`[douyin] Chromium captured CDN url (${captured.length}): ${details.url.slice(0, 96)}…`)
+    }
+    ses.webRequest.onCompleted({ urls: ['<all_urls>'] }, onCdnResponse)
+
+    blockAppNavigation = (event: Electron.Event, url: string) => {
+      if (isDouyinAppDeepLink(url)) {
+        event.preventDefault()
+        bumpDeadline()
+        console.log(`[douyin] Blocked Douyin app deep link: ${url.slice(0, 96)}…`)
+      }
+    }
+
+    onDidFinishLoad = () => bumpDeadline()
+    onDidStopLoading = () => bumpDeadline()
+    win.webContents.on('will-navigate', blockAppNavigation)
+    win.webContents.on('will-redirect', blockAppNavigation)
+    win.webContents.on('did-finish-load', onDidFinishLoad)
+    win.webContents.on('did-stop-loading', onDidStopLoading)
+
+    const evalJs = <R>(script: string, fallback: R): Promise<R> =>
+      win && !win.isDestroyed()
+        ? raceWithAbort(
+            withTimeout(
+              win.webContents.executeJavaScript(script).catch(() => fallback),
+              5_000,
+              'Douyin executeJavaScript timed out'
+            ).catch(() => fallback),
+            options?.signal
+          )
+        : Promise.resolve(fallback)
+
     try {
       const load = win.loadURL(pageUrl, {
         userAgent: ua,
@@ -517,25 +583,16 @@ async function fetchDouyinHtmlWithElectronChromium(
       throwIfAborted(options?.signal)
       await sleepWithAbort(450, options?.signal)
       if (captured && captured.length > 0) {
-        const html: string = await raceWithAbort(
-          win.webContents
-            .executeJavaScript(`document.documentElement ? document.documentElement.outerHTML : ''`)
-            .catch(() => ''),
-          options?.signal
-        )
+        const html = await evalJs<string>(`document.documentElement ? document.documentElement.outerHTML : ''`, '')
         console.log(
           `[douyin] Chromium exiting early with ${captured.length} CDN url(s) for ${pageUrl}`
         )
         return html || '<html></html>'
       }
       if (options?.enrichmentMode && captured) {
-        const videoSrc: string = await raceWithAbort(
-          win.webContents
-            .executeJavaScript(
-              `(() => { const v = document.querySelector('video'); if (!v) return ''; const s = v.currentSrc || v.src || ''; return typeof s === 'string' ? s : ''; })()`
-            )
-            .catch(() => ''),
-          options?.signal
+        const videoSrc = await evalJs<string>(
+          `(() => { const v = document.querySelector('video'); if (!v) return ''; const s = v.currentSrc || v.src || ''; return typeof s === 'string' ? s : ''; })()`,
+          ''
         )
         if (videoSrc && isLikelyDouyinVideoCdnUrl(videoSrc) && !captured.includes(videoSrc)) {
           captured.push(videoSrc)
@@ -543,17 +600,10 @@ async function fetchDouyinHtmlWithElectronChromium(
           return '<html></html>'
         }
       }
-      const html: string = await raceWithAbort(
-        win.webContents.executeJavaScript(
-          `document.documentElement ? document.documentElement.outerHTML : ''`
-        ),
-        options?.signal
-      )
+      const html = await evalJs<string>(`document.documentElement ? document.documentElement.outerHTML : ''`, '')
       if (htmlLooksHydrated(html)) {
         if (options?.enrichmentMode && captured) {
-          const fromState: string[] = await win.webContents
-            .executeJavaScript(EXTRACT_CDN_URLS_FROM_PAGE_JS)
-            .catch(() => [])
+          const fromState = await evalJs<string[]>(EXTRACT_CDN_URLS_FROM_PAGE_JS, [])
           for (const u of fromState) {
             if (typeof u === 'string' && isLikelyDouyinVideoCdnUrl(u) && !captured.includes(u)) {
               captured.push(u)
@@ -579,12 +629,7 @@ async function fetchDouyinHtmlWithElectronChromium(
       }
     }
 
-    const last: string = await raceWithAbort(
-      win.webContents
-        .executeJavaScript(`document.documentElement ? document.documentElement.outerHTML : ''`)
-        .catch(() => ''),
-      options?.signal
-    )
+    const last = await evalJs<string>(`document.documentElement ? document.documentElement.outerHTML : ''`, '')
     if (last && htmlLooksHydrated(last)) return last
 
     if (captured && captured.length > 0) {
@@ -778,20 +823,16 @@ export async function fetchDouyinHtmlWithChromium(
     if (useCloakBrowserEngine()) {
       return fetchDouyinHtmlWithCloakBrowser(pageUrl, options)
     }
-    return fetchDouyinHtmlWithElectronChromium(pageUrl, options)
-  }
-
-  if (options?.enrichmentMode) {
-    return withDouyinChromiumHydrateLock(run)
-  }
-
-  try {
-    return await run()
-  } catch (err) {
-    if (process.env.V_DOWNLOAD_CLOAK_FALLBACK === '1') {
-      console.warn('[douyin] Electron hydrate failed; trying CloakBrowser fallback…', err)
-      return fetchDouyinHtmlWithCloakBrowser(pageUrl, options)
+    try {
+      return await fetchDouyinHtmlWithElectronChromium(pageUrl, options)
+    } catch (err) {
+      if (!options?.enrichmentMode && process.env.V_DOWNLOAD_CLOAK_FALLBACK === '1' && !options?.signal?.aborted) {
+        console.warn('[douyin] Electron hydrate failed; trying CloakBrowser fallback…', err)
+        return fetchDouyinHtmlWithCloakBrowser(pageUrl, options)
+      }
+      throw err
     }
-    throw err
   }
+
+  return withDouyinChromiumHydrateLock(run)
 }

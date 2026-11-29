@@ -51,6 +51,10 @@ export function initDB(): void {
   }
 
   db = new Database(DB_PATH)
+  db.pragma('journal_mode = WAL')
+  db.pragma('synchronous = NORMAL')
+  db.pragma('busy_timeout = 5000')
+  db.pragma('auto_vacuum = INCREMENTAL')
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -170,6 +174,10 @@ export function updateDownload(
     fields.push('url = ?')
     values.push(updates.url)
   }
+  if (updates.selection_key !== undefined) {
+    fields.push('selection_key = ?')
+    values.push(updates.selection_key)
+  }
   if (updates.format !== undefined) {
     fields.push('format = ?')
     values.push(updates.format)
@@ -224,16 +232,30 @@ export function updateDownload(
   stmt.run(...values)
 }
 
+let stmtGetDownload: Database.Statement | null = null
+let stmtGetAllDownloads: Database.Statement | null = null
+let stmtDeleteDownload: Database.Statement | null = null
+let stmtReferencedThumbnails: Database.Statement | null = null
+
 export function getDownloads(): DownloadRecord[] {
   if (!db) throw new Error('Database not initialized')
-  const stmt = db.prepare('SELECT * FROM downloads ORDER BY created_at DESC')
-  return stmt.all() as DownloadRecord[]
+  stmtGetAllDownloads ??= db.prepare('SELECT * FROM downloads ORDER BY created_at DESC')
+  return stmtGetAllDownloads.all() as DownloadRecord[]
 }
 
 /** Read one queue row without materializing the full history. */
 export function getDownload(id: string): DownloadRecord | undefined {
   if (!db) throw new Error('Database not initialized')
-  return db.prepare('SELECT * FROM downloads WHERE id = ?').get(id) as DownloadRecord | undefined
+  stmtGetDownload ??= db.prepare('SELECT * FROM downloads WHERE id = ?')
+  return stmtGetDownload.get(id) as DownloadRecord | undefined
+}
+
+export function getReferencedThumbnails(): string[] {
+  if (!db) throw new Error('Database not initialized')
+  stmtReferencedThumbnails ??= db.prepare(
+    "SELECT DISTINCT thumbnail FROM downloads WHERE thumbnail IS NOT NULL AND thumbnail != ''"
+  )
+  return (stmtReferencedThumbnails.all() as Array<{ thumbnail: string }>).map((row) => row.thumbnail)
 }
 
 /** Exact indexed lookup for a completed output path without loading download history. */
@@ -288,44 +310,62 @@ export function getDownloadAdmissionCandidates(selectionKey?: string | null): Do
 }
 
 export interface DownloadProgressSummary {
-  total: number
   progress: number
+  running: number
   active: number
 }
 
-/** Aggregate dock progress in SQLite instead of copying every historical row on each refresh. */
-export function getDownloadProgressSummary(): DownloadProgressSummary {
+/** Summarize progress for active worker slots; queued rows only contribute to the Dock badge. */
+export function getDownloadProgressSummary(runningIds: readonly string[]): DownloadProgressSummary {
   if (!db) throw new Error('Database not initialized')
+  const uniqueIds = [...new Set(runningIds.map((id) => String(id || '').trim()).filter(Boolean))]
+  const placeholders = uniqueIds.length > 0 ? uniqueIds.map(() => '?').join(', ') : 'NULL'
   return db.prepare(`
     SELECT
-      COUNT(*) AS total,
-      COALESCE(SUM(CASE WHEN status = 'complete' THEN 100 ELSE progress END), 0) AS progress,
-      COALESCE(SUM(CASE WHEN status IN ('downloading', 'queued') THEN 1 ELSE 0 END), 0) AS active
+      COALESCE(SUM(CASE WHEN status = 'downloading' AND id IN (${placeholders}) THEN progress ELSE 0 END), 0) AS progress,
+      COALESCE(SUM(CASE WHEN status = 'downloading' AND id IN (${placeholders}) THEN 1 ELSE 0 END), 0) AS running,
+      COUNT(*) AS active
     FROM downloads
-    WHERE status NOT IN ('resolving', 'ready')
-  `).get() as DownloadProgressSummary
+    WHERE status IN ('downloading', 'queued')
+  `).get(...uniqueIds, ...uniqueIds) as DownloadProgressSummary
 }
 
 export function deleteDownload(id: string): void {
   if (!db) throw new Error('Database not initialized')
-  const stmt = db.prepare('DELETE FROM downloads WHERE id = ?')
-  stmt.run(id)
+  stmtDeleteDownload ??= db.prepare('DELETE FROM downloads WHERE id = ?')
+  stmtDeleteDownload.run(id)
 }
 
 export function clearCompleted(): void {
   if (!db) throw new Error('Database not initialized')
   const stmt = db.prepare("DELETE FROM downloads WHERE status IN ('complete', 'error', 'cancelled', 'interrupted')")
   stmt.run()
+  maintenanceCheckpoint()
 }
 
 export function clearAll(): void {
   if (!db) throw new Error('Database not initialized')
   const stmt = db.prepare('DELETE FROM downloads')
   stmt.run()
+  maintenanceCheckpoint()
+}
+
+export function maintenanceCheckpoint(): void {
+  if (!db) return
+  try {
+    db.pragma('incremental_vacuum(256)')
+    db.pragma('wal_checkpoint(PASSIVE)')
+  } catch {
+    /* ignore checkpoint failure */
+  }
 }
 
 export function closeDB(): void {
   if (db) {
+    stmtGetDownload = null
+    stmtGetAllDownloads = null
+    stmtDeleteDownload = null
+    stmtReferencedThumbnails = null
     db.close()
     db = null
   }

@@ -8,7 +8,7 @@ import { EntryThumbnail } from './EntryThumbnail'
 import { formatDuration } from '@/utils/format'
 import { collectionPickerLabel } from '@/utils/collectionPicker'
 import { useDialogFocus } from '@/hooks/useDialogFocus'
-import { applySelectionClick, clearSelection, isSelectAllShortcut, selectAllInOrder } from '@/utils/selection'
+import { applySelectionClick, clearSelection, isEditableTarget, isSelectAllShortcut, selectAllInOrder } from '@/utils/selection'
 import { AnimatedList } from './reactbits/AnimatedList'
 import { useTranslation } from 'react-i18next'
 import { DialogShell } from './ui'
@@ -96,6 +96,7 @@ export function CollectionPickerDialog({ sourceUrl, settings, onClose, onQueued 
   }
 
   const handleDialogKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (isEditableTarget(event.target)) return
     if (!isSelectAllShortcut(event)) return
     event.preventDefault()
     event.stopPropagation()
@@ -176,9 +177,9 @@ export function CollectionPickerDialog({ sourceUrl, settings, onClose, onQueued 
                     const key = rowKey(row)
                     const isOn = selected.has(key)
                     return <div data-selected={isOn} className="v-list-row mb-1 flex items-center gap-3 rounded-button pl-3">
-                      <input type="checkbox" checked={isOn} aria-label={t('ui.chooseNamed', { title: row.title })}
+                      <input type="checkbox" tabIndex={-1} aria-hidden="true" checked={isOn}
                         onChange={() => selectItem(key, { ctrlKey: true })} className="h-[18px] w-[18px] shrink-0 cursor-pointer accent-action" />
-                      <button type="button" onClick={(event) => selectItem(key, event)} aria-pressed={isOn} className="flex min-h-[76px] min-w-0 flex-1 items-center gap-3 rounded-button py-2 pr-3 text-left">
+                      <button type="button" onClick={(event) => selectItem(key, event)} aria-pressed={isOn} aria-label={t('ui.chooseNamed', { title: row.title })} className="flex min-h-[76px] min-w-0 flex-1 items-center gap-3 rounded-button py-2 pr-3 text-left">
                         <div className="h-14 w-14 shrink-0 overflow-hidden rounded-md bg-control"><EntryThumbnail pageUrl={row.pageUrl} thumbnail={row.thumbnail} referer={row.pageUrl || sourceUrl} /></div>
                         <div className="min-w-0 flex-1"><p className="line-clamp-2 text-[13px] font-medium leading-5">{row.title}</p>{row.duration > 0 && <p className="mt-1 text-xs text-muted-foreground">{formatDuration(row.duration)}</p>}</div>
                       </button>

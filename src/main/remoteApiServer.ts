@@ -83,6 +83,7 @@ function closeHttpServer(current: ReturnType<typeof createServer>): Promise<void
       current.closeAllConnections?.()
       finish()
     }, SERVER_CLOSE_GRACE_MS)
+    forceCloseTimer.unref?.()
 
     try {
       current.close(() => finish())
@@ -111,16 +112,24 @@ async function startRemoteApiServerUnlocked(options?: {
     created.headersTimeout = 15_000
     created.requestTimeout = 30_000
     created.keepAliveTimeout = 5_000
-    created.once('error', (err) => {
+    let settled = false
+    const onServerError = (err: Error) => {
       if (server === created) {
         server = null
         listening = null
       }
       if (!server || server === created) lastError = err instanceof Error ? err.message : String(err)
       if (isAddressInUse(err)) notifyPortConflict(bind, port)
-      reject(err)
-    })
+      if (!settled) {
+        settled = true
+        reject(err)
+      } else {
+        worklogError('remote_api_server_error', err)
+      }
+    }
+    created.on('error', onServerError)
     created.listen(port, bind, () => {
+      settled = true
       const address = created.address()
       const actualPort = address && typeof address === 'object' ? address.port : port
       server = created

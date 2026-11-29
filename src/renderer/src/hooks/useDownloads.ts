@@ -65,6 +65,10 @@ export function useDownloads() {
     downloadIndexRef.current = index
   }, [])
 
+  useEffect(() => {
+    rebuildDownloadIndex(downloads)
+  }, [downloads, rebuildDownloadIndex])
+
   const flushPending = useCallback(() => {
     flushTimerRef.current = null
     const batch = pendingRef.current
@@ -90,10 +94,9 @@ export function useDownloads() {
         next[position] = { ...current, ...updates }
       }
       if (!next) return prev
-      rebuildDownloadIndex(next)
       return next
     })
-  }, [rebuildDownloadIndex])
+  }, [])
 
   const queueProgressUpdate = useCallback(
     (id: string, updates: Partial<Download>, immediate = false) => {
@@ -245,10 +248,8 @@ export function useDownloads() {
           refreshUpdatesRef.current.set(nextTask.id, { ...current, ...nextTask })
         }
         setDownloads((prev) => {
-          if (downloadIndexRef.current.has(nextTask.id)) return prev
-          const next = [nextTask, ...prev]
-          rebuildDownloadIndex(next)
-          return next
+          if (prev.some((download) => download.id === nextTask.id)) return prev
+          return [nextTask, ...prev]
         })
       }
     })
@@ -270,7 +271,7 @@ export function useDownloads() {
   // guarantees a timed-out background resolver cannot remain visually stuck as
   // “Resolving…” after its terminal DB update.
   const hasPendingResolution = downloads.some(
-    (download) => download.status === 'resolving' || download.status === 'ready'
+    (download) => download.status === 'resolving'
   )
 
   useEffect(() => {

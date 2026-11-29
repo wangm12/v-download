@@ -181,6 +181,7 @@ export async function resolveVideoInfo(url: string, signal?: AbortSignal): Promi
 
     const infoProxyUrl = settings.get('proxyUrl') || undefined
     let douyinHint: Awaited<ReturnType<typeof getDouyinInfo>> = null
+    let douyinAttempted = false
     let douyinPageUrl = url
     if (douyinUrl) {
       try {
@@ -194,6 +195,7 @@ export async function resolveVideoInfo(url: string, signal?: AbortSignal): Promi
       if (profile) {
         return { data: { _type: 'douyin_profile', id: profile.secUid, title: 'Douyin profile', webpage_url: profile.url } }
       }
+      douyinAttempted = true
       douyinHint = await getDouyinInfo(douyinPageUrl, cookiesPath || undefined, {
         signal: resolveSignal,
         proxyUrl: infoProxyUrl,
@@ -206,7 +208,9 @@ export async function resolveVideoInfo(url: string, signal?: AbortSignal): Promi
     }
 
     let xhsHint: Awaited<ReturnType<typeof getXiaohongshuInfo>> = null
+    let xhsAttempted = false
     if (xhsUrl) {
+      xhsAttempted = true
       xhsHint = await getXiaohongshuInfo(url, cookiesPath || undefined, {
         signal: resolveSignal,
         proxyUrl: infoProxyUrl,
@@ -236,16 +240,16 @@ export async function resolveVideoInfo(url: string, signal?: AbortSignal): Promi
         if (text) return { data: text }
       }
       if (douyinUrl) {
-        const douyin = douyinHint ?? await getDouyinInfo(douyinPageUrl, cookiesPath || undefined, {
+        const douyin = douyinHint ?? (douyinAttempted ? null : await getDouyinInfo(douyinPageUrl, cookiesPath || undefined, {
           signal: resolveSignal,
           proxyUrl: infoProxyUrl,
-        })
+        }))
         if (douyin) return { data: toDouyinData(url, douyin) }
         const hint = getLastDouyinInfoError()
         if (hint) return { error: `${msg} | ${hint}` }
       }
       if (xhsUrl) {
-        const xhs = xhsHint ?? (await getXiaohongshuInfo(url, cookiesPath || undefined, {
+        const xhs = xhsHint ?? (xhsAttempted ? null : await getXiaohongshuInfo(url, cookiesPath || undefined, {
           signal: resolveSignal,
           proxyUrl: infoProxyUrl,
         }))
