@@ -1,5 +1,6 @@
 import { spawnManagedProcess } from './managedChildProcesses'
 import { existsSync, statSync } from 'node:fs'
+import { createInterface } from 'node:readline'
 import { unlink } from 'node:fs/promises'
 import { buildTranscodeArgs, createTranscodeOutputPath, type TranscodePresetId } from './transcodeModel'
 import * as settings from './settings'
@@ -51,7 +52,7 @@ export async function transcodeFile(options: TranscodeFileOptions): Promise<Tran
 
   const result = await new Promise<{ code: number | null; stderr: string }>((resolve, reject) => {
     const proc = spawnManagedProcess(ffmpegPath, args, {
-      stdio: ['ignore', 'ignore', 'pipe'],
+      stdio: ['ignore', 'pipe', 'pipe'],
       env: process.env,
       detached: process.platform !== 'win32'
     })
@@ -83,8 +84,21 @@ export async function transcodeFile(options: TranscodeFileOptions): Promise<Tran
       resolve(value)
     }
 
-    proc.stderr?.on('data', (chunk: Buffer) => {
-      stderr = `${stderr}${chunk.toString()}`.slice(-12_000)
+    let durationSec = options.durationSec ?? 0
+    let lastPercent = 0
+    if (proc.stderr) createInterface({ input: proc.stderr }).on('line', (line) => {
+      stderr = `${stderr}\n${line}`.slice(-12_000)
+      const duration = /^\s*Duration: (\d+):(\d+):([\d.]+)/.exec(line)
+      if (duration) durationSec = Number(duration[1]) * 3600 + Number(duration[2]) * 60 + Number(duration[3])
+    })
+    if (proc.stdout) createInterface({ input: proc.stdout }).on('line', (line) => {
+      if (!durationSec || !line.startsWith('out_time_us=')) return
+      const seconds = Number(line.slice('out_time_us='.length)) / 1_000_000
+      const percent = Math.min(99, Math.floor(100 * seconds / durationSec))
+      if (percent > lastPercent) {
+        lastPercent = percent
+        onProgress({ percent, phase: 'transcoding' })
+      }
     })
     proc.once('error', (error) => {
       spawnError = error

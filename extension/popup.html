@@ -14,6 +14,7 @@
     <div class="header">
       <span id="header-title" class="title">Detected Media</span>
       <span id="count" class="count"></span>
+      <button id="refresh-media" type="button" class="selection-link">Refresh media</button>
     </div>
     <section id="capture-session" class="capture-session" hidden aria-live="polite">
       <strong id="capture-title"></strong>
@@ -23,7 +24,7 @@
     </section>
     <div class="plan-selector" style="padding: 0 12px 10px">
       <label for="download-plan">Download plan</label>
-      <div style="display:flex;gap:6px;margin-top:6px"><select id="download-plan" style="min-width:0;flex:1" aria-label="Download plan"><option value="">Follow app default</option></select><button id="refresh-plans" type="button">Refresh</button></div>
+      <div style="display:flex;gap:6px;margin-top:6px"><select id="download-plan" style="min-width:0;flex:1" aria-label="Download plan"><option value="">Follow app default</option></select><button id="refresh-plans" type="button">Refresh plans</button></div>
       <p id="plan-status" role="status" style="font-size:12px;line-height:1.4"></p>
     </div>
     <div id="selection-bar" class="selection-bar" style="display:none">
@@ -36,7 +37,7 @@
     <div id="send-status" class="send-status" role="status" aria-live="polite"></div>
     <div id="empty" class="empty" style="display:none">
       <p>No media detected on this page</p>
-      <p class="hint">Play a video to detect streams</p>
+      <p class="hint">Play the video, then choose Refresh media</p>
     </div>
     <div id="footer" class="footer" style="display:none">
       <button id="download-btn" class="download-btn">Download Selected</button>

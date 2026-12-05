@@ -290,6 +290,11 @@ export function getDownloadsByIds(ids: readonly string[]): DownloadRecord[] {
 }
 
 /** Queue scheduling only needs active rows; completed history is intentionally excluded. */
+export function getRemoteJobDownloads(jobId: string): DownloadRecord[] {
+  if (!db) throw new Error('Database not initialized')
+  return db.prepare("SELECT * FROM downloads WHERE json_extract(CASE WHEN json_valid(extras) THEN extras END, '$.remoteJobId') = ? ORDER BY playlist_index, created_at").all(jobId) as DownloadRecord[]
+}
+
 export function getDownloadsByStatus(...statuses: string[]): DownloadRecord[] {
   if (!db) throw new Error('Database not initialized')
   const values = [...new Set(statuses.filter(Boolean))]
@@ -304,7 +309,11 @@ export function getDownloadAdmissionCandidates(selectionKey?: string | null): Do
   return db.prepare(`
     SELECT id, url, status, file_path, created_at, selection_key
     FROM downloads
-    ${selectionKey === undefined ? '' : 'WHERE selection_key IS @selectionKey'}
+    WHERE ${selectionKey === undefined ? '' : 'selection_key IS @selectionKey AND'}
+      CASE WHEN instr(extras, '"remoteJobId"') OR instr(extras, '"remoteOutputDir"') THEN
+        coalesce(json_extract(CASE WHEN json_valid(extras) THEN extras END, '$.remoteJobId'),
+                 json_extract(CASE WHEN json_valid(extras) THEN extras END, '$.remoteOutputDir')) IS NULL
+      ELSE 1 END
     ORDER BY created_at DESC
   `).all(...(selectionKey === undefined ? [] : [{ selectionKey }])) as DownloadAdmissionRecord[]
 }
@@ -336,10 +345,12 @@ export function deleteDownload(id: string): void {
   stmtDeleteDownload.run(id)
 }
 
-export function clearCompleted(): void {
+export function clearCompleted(ids: string[]): void {
   if (!db) throw new Error('Database not initialized')
-  const stmt = db.prepare("DELETE FROM downloads WHERE status IN ('complete', 'error', 'cancelled', 'interrupted')")
-  stmt.run()
+  const stmt = db.prepare("DELETE FROM downloads WHERE id = ? AND status = 'complete'")
+  db.transaction(() => {
+    for (const id of ids) stmt.run(id)
+  })()
   maintenanceCheckpoint()
 }
 

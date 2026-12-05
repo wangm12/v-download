@@ -12,6 +12,7 @@ import * as db from './database'
 import * as settings from './settings'
 import * as ytdlp from './ytdlp'
 import * as ffmpegDownload from './ffmpegDownload'
+import { HLS_INCOMPLETE_ERROR } from './hlsIntegrity'
 import { normalizeDownloadQuality } from './downloadQuality'
 import { downloadProgressPayload, type ProgressExtras } from './downloadProgress'
 import { delayWithAbort } from './httpClient'
@@ -44,7 +45,7 @@ import * as dockProgress from './dockProgress'
 import { basename, dirname, extname, isAbsolute, join, relative, sep, resolve as resolvePath } from 'path'
 import { existsSync } from 'fs'
 import { createReadStream } from 'fs'
-import { lstat, link, mkdir, open, realpath, stat, readdir, unlink, rm } from 'fs/promises'
+import { lstat, link, mkdir, open, realpath, stat, readdir, unlink, rm, rmdir } from 'fs/promises'
 import { pipeline } from 'stream/promises'
 import { statfs } from 'fs/promises'
 import {
@@ -361,8 +362,7 @@ function usableYtdlpMediaId(value: unknown): string {
 async function findYtdlpOutputByIdMarker(
   outDir: string,
   ytdlpId: string,
-  outputExtGuess: string,
-  recursive = false
+  outputExtGuess: string
 ): Promise<{ path: string; size: number } | null> {
   const marker = `[${ytdlpId}]`
   const exts = new Set(
@@ -371,9 +371,7 @@ async function findYtdlpOutputByIdMarker(
       : ['mp4', 'mkv', 'webm', 'm4a']
   )
   try {
-    const files = recursive
-      ? await collectRegularFiles(outDir)
-      : (await readdir(outDir)).map((f) => join(outDir, f))
+    const files = await collectRegularFiles(outDir)
     for (const p of files) {
       const f = basename(p)
       if (!f.includes(marker)) continue
@@ -393,64 +391,6 @@ async function findYtdlpOutputByIdMarker(
     /* dir missing */
   }
   return null
-}
-
-async function tryAdoptExistingYtdlpOutput(
-  task: DownloadTask,
-  outDir: string,
-  cookiesPath: string | undefined,
-  ytdlpPath: string | undefined,
-  outputExtGuess: string
-): Promise<boolean> {
-  const taskMeta = task.metadata as Record<string, unknown> | undefined
-  if (taskMeta?.douyinImageUrls || taskMeta?.xhsImageUrls) return false
-
-  let ytdlpId = usableYtdlpMediaId(taskMeta?.ytdlpId)
-  if (!ytdlpId) {
-    try {
-      const info = await ytdlp.getVideoInfo(
-        task.url,
-        cookiesPath || undefined,
-        ytdlpPath,
-        getTaskAbortSignal(task.id)
-      )
-      const row = info as { id?: string }
-      ytdlpId = usableYtdlpMediaId(row?.id)
-      if (ytdlpId) {
-        const merged = { ...(taskMeta ?? {}), ytdlpId }
-        task.metadata = merged
-        db.updateDownload(task.id, { extras: serializeTaskExtrasPreservingOwnership(task.id, merged) })
-      }
-    } catch {
-      return false
-    }
-  }
-  if (!ytdlpId) return false
-
-  const hit = await findYtdlpOutputByIdMarker(outDir, ytdlpId, outputExtGuess)
-  if (!hit || isTaskAborted(task.id)) return false
-
-  task.filePath = hit.path
-  const note = writeTaskNote(task, 'sidecar', hit.path)
-  if (note) await persistTaskOutputIdentity(task.id, outDir, 'ownedOutputFiles', note.path, note.identity)
-  task.status = 'complete'
-  task.progress = 100
-  task.error = null
-  task.errorCode = null
-  task.updatedAt = new Date().toISOString()
-  taskExtraMeta.delete(task.id)
-  db.updateDownload(task.id, {
-    status: 'complete',
-    progress: 100,
-    file_path: hit.path,
-    file_size: hit.size,
-    error: null,
-    error_code: null,
-    extras: serializeTaskExtrasPreservingOwnership(task.id, task.metadata as Record<string, unknown> | undefined)
-  })
-  emitProgress(task)
-  console.log(`[runTask] adopted existing yt-dlp file id=${task.id.slice(0, 8)} path=${hit.path}`)
-  return true
 }
 
 function createOutputPublishEntry(
@@ -663,7 +603,7 @@ export type TaskStatus =
   | 'cancelled'
   | 'paused'
 
-export interface DownloadTask {
+export interface DownloadTask extends ProgressExtras {
   id: string
   url: string
   title: string
@@ -672,6 +612,9 @@ export interface DownloadTask {
   status: TaskStatus
   progress: number
   filePath: string | null
+  fileSize?: number | null
+  width?: number
+  height?: number
   /** Effective destination, resolved by the same owner as the download writer. */
   outputDir?: string
   thumbnail: string | null
@@ -714,7 +657,7 @@ export interface AdmitResult {
   notice?: QueueNotice
 }
 
-let activeDownloads = new Map<string, { cancel: () => void; getStderr?: () => string; getDestinations?: () => string[] }>()
+let activeDownloads = new Map<string, { cancel: () => void; finishRecording?: () => boolean; getStderr?: () => string; getDestinations?: () => string[] }>()
 const activeTaskRuns = new Map<string, Promise<void>>()
 /** Tasks the user removed/cancelled; in-flight runTask loops must exit without touching DB. */
 const abortedTaskIds = new Set<string>()
@@ -728,10 +671,12 @@ let activeThumbnailExtracts = 0
 const MAX_ACTIVE_THUMBNAIL_EXTRACTS = 2
 const MAX_QUEUED_THUMBNAIL_EXTRACTS = 64
 const taskExtraMeta = new Map<string, { mediaType?: string; referer?: string; customHeaders?: Record<string, string> }>()
-const transcodeJobs = new Set<string>()
+type ActiveTranscode = { id: string; preset: TranscodePresetId; status: 'started' | 'progress'; percent: number }
+const transcodeJobs = new Map<string, ActiveTranscode>()
 const transcodeAbortControllers = new Map<string, AbortController>()
 const activeTranscodeRuns = new Map<string, Promise<void>>()
 const taskSpeedBytes = new Map<string, number>()
+const activeProgress = new Map<string, ProgressExtras & { progress: number }>()
 const progressEmitLastAt = new Map<string, number>()
 const lastProgressDbWriteAt = new Map<string, { at: number; pct: number }>()
 const PROGRESS_EMIT_MIN_MS = 400
@@ -753,6 +698,7 @@ function persistProgressThrottled(id: string, progress: number): void {
 }
 
 function cleanupTaskRuntimeState(id: string, opts: { keepAborted?: boolean } = {}): void {
+  activeProgress.delete(id)
   progressEmitLastAt.delete(id)
   lastProgressDbWriteAt.delete(id)
   taskSpeedBytes.delete(id)
@@ -876,8 +822,10 @@ function emitToRenderer(channel: string, data: unknown): void {
   }
 }
 
-export function emitInfoResolveResult(data: unknown): void {
-  emitToRenderer('info-resolve-result', data)
+export function infoResolveWindow(ownerId?: number): BrowserWindow | null {
+  const owner = ownerId === undefined ? null : BrowserWindow.fromId(ownerId)
+  if (owner && !owner.isDestroyed()) return owner
+  return mainWindow && !mainWindow.isDestroyed() ? mainWindow : null
 }
 
 function localizedNotice(notice?: QueueNotice): QueueNotice | undefined {
@@ -909,6 +857,8 @@ function stripOutputOwnershipMetadata(metadata: Record<string, unknown>): Record
 
 function stripUntrustedTaskMetadata(metadata: Record<string, unknown>): Record<string, unknown> {
   const clean = stripOutputOwnershipMetadata(metadata)
+  delete clean.transcodePath
+  delete clean.transcodePreset
   delete clean.remoteResolvedPlaylist
   delete clean.remoteOutputDir
   delete clean.remoteJobId
@@ -968,6 +918,9 @@ function taskFromRecord(r: db.DownloadRecord): DownloadTask {
     status: r.status as TaskStatus,
     progress: r.progress,
     filePath: r.file_path,
+    fileSize: r.file_size,
+    width: typeof metadata.width === 'number' ? metadata.width : undefined,
+    height: typeof metadata.height === 'number' ? metadata.height : undefined,
     thumbnail: r.thumbnail,
     duration: r.duration,
     metadata,
@@ -1040,10 +993,20 @@ export function addDownloadListener(listener: (task: DownloadTask) => void): () 
   }
 }
 
+let batchingQueueChanges = false
+
 function emitProgress(task: DownloadTask, extras?: ProgressExtras, opts?: { force?: boolean }): void {
   const stateChange = ['resolving', 'ready', 'complete', 'error', 'cancelled', 'paused', 'interrupted'].includes(task.status)
-  const isStart = task.status === 'downloading' && task.progress <= 1
-  if (!opts?.force && !stateChange && !isStart) {
+  const previous = activeProgress.get(task.id)
+  const isStart = task.status === 'downloading' && !previous
+  const phaseChanged = task.status === 'downloading' && extras?.phase && extras.phase !== previous?.phase
+  if (task.status === 'downloading') {
+    extras ??= previous
+    activeProgress.set(task.id, { ...extras, progress: task.progress })
+  } else {
+    activeProgress.delete(task.id)
+  }
+  if (!opts?.force && !stateChange && !isStart && !phaseChanged) {
     const now = Date.now()
     const last = progressEmitLastAt.get(task.id) ?? 0
     if (now - last < PROGRESS_EMIT_MIN_MS) return
@@ -1051,11 +1014,16 @@ function emitProgress(task: DownloadTask, extras?: ProgressExtras, opts?: { forc
   } else {
     progressEmitLastAt.set(task.id, Date.now())
   }
-  if (task.status === 'downloading' || stateChange) updateDockProgress()
+  if (!batchingQueueChanges && (task.status === 'downloading' || stateChange)) updateDockProgress()
+  if (task.status === 'complete') {
+    task.fileSize ??= db.getDownload(task.id)?.file_size
+    if (typeof task.metadata.width === 'number') task.width = task.metadata.width
+    if (typeof task.metadata.height === 'number') task.height = task.metadata.height
+  }
   if (task.status === 'complete' && (!task.thumbnail || !isLocalThumbnailUrl(task.thumbnail))) {
     scheduleThumbnailPersistenceForTask(task)
   }
-  emitToRenderer('download-progress', downloadProgressPayload(task, extras, opts?.force))
+  if (!batchingQueueChanges) emitToRenderer('download-progress', downloadProgressPayload(task, extras, opts?.force))
   for (const listener of downloadListeners) {
     try {
       listener(task)
@@ -1066,17 +1034,7 @@ function emitProgress(task: DownloadTask, extras?: ProgressExtras, opts?: { forc
 }
 
 function emitThumbnailRefresh(task: DownloadTask): void {
-  emitToRenderer('download-progress', {
-    id: task.id,
-    status: task.status,
-    progress: task.progress,
-    title: task.title,
-    thumbnail: task.thumbnail,
-    speed: '',
-    eta: '',
-    totalSize: null,
-    phase: null,
-  })
+  emitToRenderer('download-progress', { id: task.id, thumbnail: task.thumbnail })
 }
 
 function douyinResolveUrlForTask(task: DownloadTask): string {
@@ -1389,7 +1347,12 @@ function outputFilePresent(filePath: string | null | undefined): boolean {
 
 function requeueMissingOutput(record: db.DownloadRecord): DownloadTask {
   clearTaskAborted(record.id)
+  const extras = metadataFromRecord(record)
+  // A completed task may have published converted copies after its primary output.
+  // The missing primary must be downloaded again, even if a derivative still exists.
+  delete extras.ownedOutputPublishJournal
   db.updateDownload(record.id, {
+    extras: serializeOwnedExtras(extras),
     status: 'queued',
     progress: 0,
     file_path: null,
@@ -1415,6 +1378,7 @@ function admitExistingTask(url: string, forceNew?: boolean, selectionKey?: strin
   })
   if (decision.action === 'create') return null
   if (decision.action === 'requeue') {
+    if (transcodeJobs.has(reusable.id)) return null
     return { task: requeueMissingOutput(reusable), outcome: 'requeued', notice: localizedNotice(decision.notice) }
   }
   if (decision.action === 'retry') {
@@ -1440,12 +1404,13 @@ export function addTask(options: AddTaskOptions): DownloadTask {
   return addTaskAdmitted(options).task
 }
 
-/** Add a resolver-confirmed multi-entry page as one yt-dlp playlist task. */
-export function addResolvedMultiOutputTask(options: AddTaskOptions): DownloadTask {
-  return insertQueuedTask(prepareDownloadRequest(options), true)
+/** Only the remote job service can assign the storage root and job identity. */
+export function addRemoteTask(options: AddTaskOptions, job: { id: string; outputDir: string }, resolvedMultiOutput = false): DownloadTask {
+  const prepared = prepareDownloadRequest({ ...options, outputDir: job.outputDir, metadata: { ...options.metadata, remoteJobId: job.id } })
+  return insertQueuedTask(prepared, { id: job.id, outputDir: job.outputDir, resolvedMultiOutput })
 }
 
-function insertQueuedTask(options: AddTaskOptions, resolvedMultiOutput = false): DownloadTask {
+function insertQueuedTask(options: AddTaskOptions, remote?: { id: string; outputDir: string; resolvedMultiOutput: boolean }): DownloadTask {
   const id = uuidv4()
   const quality = options.quality ?? settings.get('defaultVideoQuality')
 
@@ -1461,7 +1426,11 @@ function insertQueuedTask(options: AddTaskOptions, resolvedMultiOutput = false):
       customHeaders: options.customHeaders
     })
   })
-  if (resolvedMultiOutput) mergedMetadata.remoteResolvedPlaylist = true
+  if (remote) {
+    mergedMetadata.remoteJobId = remote.id
+    mergedMetadata.remoteOutputDir = remote.outputDir
+    if (remote.resolvedMultiOutput) mergedMetadata.remoteResolvedPlaylist = true
+  }
 
   const task: DownloadTask = {
     id,
@@ -2390,7 +2359,10 @@ async function runTask(task: DownloadTask): Promise<void> {
       ? { ...defaultDownloadSelection(quality), output: 'mp4' as const }
       : undefined
   )
-  const prepareOutput = (path: string) => prepareSelectedOutput(path, selection, getTaskAbortSignal(task.id), () => emitProgress(task, { phase: 'transcoding' }, { force: true }))
+  let videoDimensions: { width: number; height: number } | undefined
+  const prepareOutput = (path: string) => prepareSelectedOutput(path, selection, getTaskAbortSignal(task.id),
+    () => emitProgress(task, { phase: 'transcoding' }, { force: true }),
+    (dimensions) => { videoDimensions = dimensions })
   const referer = cached?.referer || (taskMeta?.referer as string) || undefined
   const resolvedNetwork = resolveTaskDownloadOverrides({
     remoteJobId: typeof taskMeta?.remoteJobId === 'string' ? taskMeta.remoteJobId : '',
@@ -2564,19 +2536,10 @@ async function runTask(task: DownloadTask): Promise<void> {
   if (!hasSpace) {
     task.progress = 0
     setTaskError(task, 'Not enough free disk space to start download.', 'STORAGE_UNAVAILABLE')
+    emitProgress(task)
     releaseSlot()
     processQueue()
     return
-  }
-
-  if (!skipAdoptExisting && !mediaType && !useMultiOutputPlaylist) {
-    if (await tryAdoptExistingYtdlpOutput(task, outDir, cookiesPath || undefined, ytdlpPath, outputExtGuess)) {
-      if (stopIfAborted()) return
-      releaseSlot()
-      processQueue()
-      return
-    }
-    if (stopIfAborted()) return
   }
 
   const directEngine = settings.get('directMediaEngine')
@@ -2615,6 +2578,11 @@ async function runTask(task: DownloadTask): Promise<void> {
   let attemptedFfmpeg = false
   if (tryFfmpegFirst) {
     attemptedFfmpeg = true
+    if (task.progress > 0) {
+      task.progress = 0
+      db.updateDownload(task.id, { progress: 0 })
+      emitProgress(task, {}, { force: true })
+    }
     await mkdir(taskStagingDir, { recursive: true })
     const stagedRelativePath = relative(outDir, finalPath)
     const stagedPartPath = join(taskStagingDir, `${stagedRelativePath}.part`)
@@ -2653,12 +2621,13 @@ async function runTask(task: DownloadTask): Promise<void> {
     workerCancel = fdp.cancel
     activeDownloads.set(task.id, {
       cancel: fdp.cancel,
+      finishRecording: fdp.finishRecording,
       getStderr: fdp.getStderr,
       getDestinations: fdp.getDestinations
     })
     fdp.onProgress((progress) => {
       if (isTaskAborted(task.id)) return
-      const pct = mergeMonotonicProgress(task, progress.percent)
+      const pct = progress.percent
       task.progress = pct
       task.status = 'downloading'
       task.updatedAt = new Date().toISOString()
@@ -2682,6 +2651,12 @@ async function runTask(task: DownloadTask): Promise<void> {
     }
     if (isTaskAborted(task.id)) {
       await unlink(stagedPartPath).catch(() => {})
+      if (db.getDownload(task.id)?.status === 'paused') {
+        db.updateDownload(task.id, { progress: 0 })
+        task.status = 'paused'
+        task.progress = 0
+        emitProgress(task)
+      }
       if (!shouldPreserveYtdlpStaging(task.id)) {
         await rm(taskStagingDir, { recursive: true, force: true }).catch(() => {})
       }
@@ -2723,7 +2698,8 @@ async function runTask(task: DownloadTask): Promise<void> {
     }
 
     let ffmpegOutputValidationError = ''
-    if (code === 0 && current?.status !== 'paused') {
+    // FFmpeg closes the muxer on SIGINT and exits 255 after a requested live finish.
+    if ((code === 0 || (code === 255 && fdp.finishedByUser())) && current?.status !== 'paused') {
       const MIN_OUTPUT_BYTES = 512
       try {
         const st = await stat(stagedPartPath)
@@ -2744,7 +2720,8 @@ async function runTask(task: DownloadTask): Promise<void> {
           if (!validation.valid) {
             ffmpegOutputValidationError = validation.error || 'FFmpeg output failed integrity validation'
           } else {
-            const preparedPath = await prepareOutput(stagedPartPath)
+            videoDimensions = validation.videoDimensions
+            const preparedPath = selection ? await prepareOutput(stagedPartPath) : stagedPartPath
             if (stopIfAborted()) return
             let publishSourceIdentity: PersistedOutputIdentity | null = null
             const published = await publishStagedFile(
@@ -2807,11 +2784,13 @@ async function runTask(task: DownloadTask): Promise<void> {
             task.errorCode = null
             task.updatedAt = new Date().toISOString()
             taskExtraMeta.delete(task.id)
+            if (videoDimensions) Object.assign(task.metadata, videoDimensions)
             db.updateDownload(task.id, {
               status: 'complete',
               progress: 100,
               file_path: actualFinalPath,
-              file_size: st.size,
+              file_size: published.size,
+              ...(videoDimensions ? { extras: serializeTaskExtrasPreservingOwnership(task.id, task.metadata) } : {}),
               error: null,
               error_code: null
             })
@@ -2841,7 +2820,7 @@ async function runTask(task: DownloadTask): Promise<void> {
       const failure = ffmpegOutputValidationError
         ? `FFmpeg output validation failed: ${ffmpegOutputValidationError}`
         : stderrTail || (code !== 0 ? `ffmpeg exited with code ${code}` : 'ffmpeg produced no output file')
-      setTaskError(task, failure)
+      setTaskError(task, failure, ffmpegOutputValidationError === HLS_INCOMPLETE_ERROR ? 'NETWORK_RETRYABLE' : undefined)
       emitProgress(task)
       await rm(taskStagingDir, { recursive: true, force: true }).catch(() => {})
       releaseSlot()
@@ -2941,10 +2920,13 @@ async function runTask(task: DownloadTask): Promise<void> {
 
   const bindProgress = (): void => {
     workerCancel = dp.cancel
-    activeDownloads.set(task.id, { cancel: dp.cancel, getStderr: dp.getStderr, getDestinations: dp.getDestinations })
+    activeDownloads.set(task.id, { cancel: dp.cancel, finishRecording: dp.finishRecording, getStderr: dp.getStderr, getDestinations: dp.getDestinations })
+    let lastPhase = ''
     dp.onProgress((progress) => {
       if (isTaskAborted(task.id)) return
-      const pct = mergeMonotonicProgress(task, progress.percent)
+      const phaseChanged = Boolean(lastPhase && progress.phase && lastPhase !== progress.phase)
+      lastPhase = progress.phase
+      const pct = Math.min(99, phaseChanged ? progress.percent : mergeMonotonicProgress(task, progress.percent))
       task.progress = pct
       task.status = 'downloading'
       task.updatedAt = new Date().toISOString()
@@ -2957,7 +2939,7 @@ async function runTask(task: DownloadTask): Promise<void> {
         eta: progress.eta,
         totalSize: progress.total,
         phase: progress.phase,
-      })
+      }, { force: phaseChanged })
     })
   }
   bindProgress()
@@ -3055,8 +3037,17 @@ async function runTask(task: DownloadTask): Promise<void> {
         return
       }
 
-      if (code !== 0) {
+      const incompleteVod = dp.hasIncompleteVod?.() === true
+      if (code !== 0 || incompleteVod) {
         const stderr = dp.getStderr().trim()
+        const incompleteFragments = incompleteVod || /fragment \d+ (?:not found|could not be downloaded)|unable to download (?:video )?fragment/i.test(stderr)
+        if (incompleteFragments) {
+          // Concurrent fragment workers can leave a resume cursor past the failed segment.
+          // Keep the task, but rebuild its transfer scratch on the next attempt.
+          // A successful external muxer already moved its incomplete output into staging.
+          await rm(incompleteVod ? ytdlpStagingDir : ytdlpTempDir, { recursive: true, force: true })
+          task.progress = 0
+        }
         const stderrTail = stderr ? stderr.split('\n').filter(Boolean).slice(-6).join('\n') : ''
         if (stderrTail) {
           console.warn(`[runTask] id=${task.id.slice(0,8)} yt-dlp stderr tail:\n${sanitizeResolverError(stderrTail)}`)
@@ -3075,7 +3066,7 @@ async function runTask(task: DownloadTask): Promise<void> {
           return
         }
         if (!recovered) {
-          let taskError = downloadProcessFailure(stderr, code)
+          let taskError = incompleteVod ? HLS_INCOMPLETE_ERROR : downloadProcessFailure(stderr, code)
           if (!taskMeta?.recaptureRevision && !isAudio && isDouyinUrl(task.url)) {
             const hint = getLastDouyinInfoError()
             if (hint) {
@@ -3085,7 +3076,7 @@ async function runTask(task: DownloadTask): Promise<void> {
             }
           }
           taskError = `${taskError} — ${classifyResolverError(taskError).action}`
-          setTaskError(task, taskError)
+          setTaskError(task, taskError, incompleteFragments ? 'NETWORK_RETRYABLE' : undefined)
           emitProgress(task)
         }
         releaseSlot()
@@ -3480,7 +3471,7 @@ async function runTask(task: DownloadTask): Promise<void> {
 
       // 2) Filename contains yt-dlp video id (matches our default -o template)
       if (!filePath && ytdlpId) {
-        const hit = await findYtdlpOutputByIdMarker(ytdlpStagingDir, ytdlpId, outputExtGuess, true)
+        const hit = await findYtdlpOutputByIdMarker(ytdlpStagingDir, ytdlpId, outputExtGuess)
         if (hit) {
           filePath = hit.path
           fileSize = hit.size
@@ -3625,11 +3616,13 @@ async function runTask(task: DownloadTask): Promise<void> {
       task.errorCode = null
       task.updatedAt = new Date().toISOString()
       taskExtraMeta.delete(task.id)
+      if (videoDimensions) Object.assign(task.metadata, videoDimensions)
       db.updateDownload(task.id, {
         status: 'complete',
         progress: 100,
         file_path: filePath,
         file_size: fileSize,
+        ...(videoDimensions ? { extras: serializeTaskExtrasPreservingOwnership(task.id, task.metadata) } : {}),
         error: null,
         error_code: null
       })
@@ -3661,6 +3654,10 @@ async function runTask(task: DownloadTask): Promise<void> {
     }
     bindClose()
   })
+}
+
+export function finishLiveRecording(id: string): boolean {
+  return activeDownloads.get(id)?.finishRecording?.() ?? false
 }
 
 let pendingQueue = false
@@ -4254,6 +4251,32 @@ export async function deleteTasks(ids: string[]): Promise<{ removed: number }> {
   return { removed }
 }
 
+export function getTranscodeProgress(id: string): ActiveTranscode | null {
+  return transcodeJobs.get(id) ?? null
+}
+
+async function originalTranscodeInput(filePath: string, root: string, extras: Record<string, unknown>): Promise<string> {
+  if (!extras.transcodePreset || extras.transcodePath) return filePath
+  const stem = basename(filePath, extname(filePath))
+  const entries = Array.isArray(extras.ownedOutputFiles) ? extras.ownedOutputFiles as PersistedOwnedOutput[] : []
+  const candidates = entries.filter((entry) => {
+    const path = resolvePath(root, entry.path)
+    const sourceStem = basename(path, extname(path))
+    return path !== filePath && dirname(path) === dirname(filePath) && isPathInside(root, path) &&
+      stem.startsWith(sourceStem) && /^(?:\.transcoded(?:-\d+| \(\d+\))?)+$/.test(stem.slice(sourceStem.length)) &&
+      /\.(mp4|mkv|mov|webm|flv|avi|m4v|ts|mp3|m4a|ogg|opus|flac|wav|aac)$/i.test(path)
+  })
+  const stemLength = (entry: PersistedOwnedOutput) => basename(entry.path, extname(entry.path)).length
+  const shortest = Math.min(...candidates.map(stemLength))
+  const originals = candidates.filter((entry) => stemLength(entry) === shortest)
+  if (originals.length === 1) {
+    const path = resolvePath(root, originals[0].path)
+    const st = await lstat(path, { bigint: true })
+    if (st.isFile() && outputIdentityMatches(st, originals[0], true) && isPathInside(await realpath(root), await realpath(path))) return path
+  }
+  throw new Error('The original download for this converted file could not be identified. Download the original again to convert it.')
+}
+
 export function isTranscoding(id: string): boolean {
   return transcodeJobs.has(id)
 }
@@ -4267,7 +4290,8 @@ export async function transcodeTask(id: string, preset: TranscodePresetId): Prom
     throw new Error('Only completed downloads with an available file can be transcoded')
   }
 
-  transcodeJobs.add(id)
+  const started = { id, preset, status: 'started' as const, percent: 0 }
+  transcodeJobs.set(id, started)
   const abortController = new AbortController()
   transcodeAbortControllers.set(id, abortController)
   let resolveRun!: () => void
@@ -4275,7 +4299,7 @@ export async function transcodeTask(id: string, preset: TranscodePresetId): Prom
   activeTranscodeRuns.set(id, activeRun)
   let transcodeStagingDir = ''
   try {
-    emitToRenderer('transcode-progress', { id, preset, status: 'started', percent: 0 })
+    emitToRenderer('transcode-progress', started)
     const task = taskFromRecord(record)
     const recordExtras = metadataFromRecord(record)
     const storedRoot = typeof recordExtras.ownedOutputRoot === 'string' && isAbsolute(recordExtras.ownedOutputRoot)
@@ -4289,7 +4313,8 @@ export async function transcodeTask(id: string, preset: TranscodePresetId): Prom
       }
     }
     persistTaskOutputRoot(id, outputRoot)
-    const reservedOutputPath = await chooseSafeOutputPath(createTranscodeOutputPath(record.file_path, preset), id)
+    const inputPath = await originalTranscodeInput(record.file_path, outputRoot, recordExtras)
+    const reservedOutputPath = await chooseSafeOutputPath(createTranscodeOutputPath(inputPath, preset), id)
     const relativeOutputPath = relative(outputRoot, reservedOutputPath)
     if (!relativeOutputPath || isAbsolute(relativeOutputPath) || !isPathInside(outputRoot, reservedOutputPath)) {
       throw new Error('Transcode output escaped the download directory')
@@ -4298,13 +4323,16 @@ export async function transcodeTask(id: string, preset: TranscodePresetId): Prom
     const stagedOutputPath = join(transcodeStagingDir, relativeOutputPath)
     await mkdir(dirname(stagedOutputPath), { recursive: true })
     const stagedResult = await transcodeFile({
-      inputPath: record.file_path,
+      inputPath,
       preset,
       outputPath: stagedOutputPath,
       durationSec: task.duration,
       signal: abortController.signal,
       onProgress: (progress) => {
-        emitToRenderer('transcode-progress', { id, preset, status: 'progress', ...progress })
+        if (progress.phase === 'complete') return
+        const event = { id, preset, status: 'progress' as const, ...progress }
+        transcodeJobs.set(id, event)
+        emitToRenderer('transcode-progress', event)
       },
     })
 
@@ -4360,10 +4388,10 @@ export async function transcodeTask(id: string, preset: TranscodePresetId): Prom
       throw new Error('The download was removed or transcoding was cancelled')
     }
 
-    const metadata = { ...task.metadata, transcodePreset: preset }
+    const metadata = { ...task.metadata, transcodePreset: preset, transcodePath: outputPath }
     db.updateDownload(id, {
-      file_path: outputPath,
-      file_size: published.size,
+      file_path: inputPath,
+      file_size: inputPath === record.file_path ? record.file_size : (await stat(inputPath)).size,
       extras: serializeTaskExtrasPreservingOwnership(id, metadata),
       error: null,
       error_code: null,
@@ -4399,18 +4427,28 @@ export async function transcodeTask(id: string, preset: TranscodePresetId): Prom
   }
 }
 
+export function getFinishedResolutions(ids: string[]): DownloadTask[] {
+  return db.getDownloadsByIds(ids).filter((row) => row.status !== 'resolving').map(taskFromRecord)
+}
+
+function currentTaskFromRecord(record: db.DownloadRecord): DownloadTask {
+  const task = taskFromRecord(record)
+  const current = task.status === 'downloading' ? activeProgress.get(task.id) : undefined
+  return current ? Object.assign(task, current) : task
+}
+
 export function getAll(): DownloadTask[] {
-  return db.getDownloads().map(taskFromRecord)
+  return db.getDownloads().map(currentTaskFromRecord)
 }
 
 /** Return one queue task without reading the entire download history. */
 export function getById(id: string): DownloadTask | undefined {
   const record = db.getDownload(id)
-  return record ? taskFromRecord(record) : undefined
+  return record ? currentTaskFromRecord(record) : undefined
 }
 
 export function getByStatus(...statuses: string[]): DownloadTask[] {
-  return db.getDownloadsByStatus(...statuses).map(taskFromRecord)
+  return db.getDownloadsByStatus(...statuses).map(currentTaskFromRecord)
 }
 
 function stagingTaskSegment(taskId: string): string {
@@ -4462,10 +4500,7 @@ function removeStagingDirectoriesForRecords(records: db.DownloadRecord[]): void 
       await rm(dir, { recursive: true, force: true }).catch(() => {})
       const parent = dirname(dir)
       if (basename(parent) === '.vdl-staging') {
-        const entries = await readdir(parent).catch(() => null)
-        if (entries && entries.length === 0) {
-          await rm(parent, { recursive: true, force: true }).catch(() => {})
-        }
+        await rmdir(parent).catch(() => {})
       }
     })
   )
@@ -4492,15 +4527,21 @@ export async function stopActiveDownloads(): Promise<void> {
   ])
 }
 
-export function clearCompleted(): void {
-  const finished = db.getDownloadsByStatus('complete', 'error', 'cancelled', 'interrupted')
+export async function clearCompleted(): Promise<void> {
+  let finished = db.getDownloadsByStatus('complete').filter((row) => !transcodeJobs.has(row.id))
+  const finishing = finished.flatMap((row) => activeTaskRuns.get(row.id) ?? [])
+  if (finishing.length) {
+    await Promise.allSettled(finishing)
+    finished = db.getDownloadsByIds(finished.map((row) => row.id))
+      .filter((row) => row.status === 'complete' && !transcodeJobs.has(row.id) && !activeTaskRuns.has(row.id))
+  }
+  if (!finished.length) return
   for (const row of finished) {
     thumbnailAbortControllers.get(row.id)?.abort()
     cancelTaskThumbnailPersist(row.id)
     cleanupTaskRuntimeState(row.id)
   }
-  for (const controller of transcodeAbortControllers.values()) controller.abort()
-  db.clearCompleted()
+  db.clearCompleted(finished.map((row) => row.id))
   removeStagingDirectoriesForRecords(finished)
   scheduleOrphanThumbnailPrune()
   emitToRenderer('download-progress', { cleared: true })
@@ -4527,6 +4568,7 @@ export function clearAll(): void {
   }
   abortedTaskIds.clear()
   taskAbortControllers.clear()
+  activeProgress.clear()
   progressEmitLastAt.clear()
   lastProgressDbWriteAt.clear()
   taskExtraMeta.clear()
@@ -4538,21 +4580,24 @@ export function clearAll(): void {
   processQueue()
 }
 
-export function pauseAll(): void {
-  const all = db.getDownloadsByStatus('downloading', 'queued')
-  for (const r of all) {
-    if (r.status === 'downloading' || r.status === 'queued') {
-      pauseTask(r.id)
-    }
+function applyQueueAction(rows: db.DownloadRecord[], action: (id: string) => boolean): void {
+  if (!rows.length) return
+  batchingQueueChanges = true
+  try {
+    for (const row of rows) action(row.id)
+  } finally {
+    batchingQueueChanges = false
+    updateDockProgress()
+    emitToRenderer('download-progress', { bulkUpdated: true })
   }
 }
 
+export function pauseAll(): void {
+  applyQueueAction(db.getDownloadsByStatus('downloading', 'queued'), pauseTask)
+}
+
 export function resumeAll(): void {
-  const all = db.getDownloadsByStatus('paused', 'interrupted', 'error')
-  for (const r of all) {
-    // Do not bulk-resume user-cancelled items; per-row Retry still works for those.
-    retryTask(r.id)
-  }
+  applyQueueAction(db.getDownloadsByStatus('paused', 'interrupted', 'error'), retryTask)
 }
 
 /** Resume only the interrupted rows named by the recovery banner, rechecking their current state. */

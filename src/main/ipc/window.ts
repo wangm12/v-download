@@ -92,7 +92,7 @@ export function registerWindowHandlers(ctx: WindowContext): void {
     return true
   })
 
-  const safeDownloadPath = (candidate: unknown): string | null => {
+  const safeDownloadPath = (candidate: unknown, taskId?: unknown): string | null => {
     if (typeof candidate !== 'string' || candidate.length === 0 || candidate.length > 4096 || !existsSync(candidate)) return null
     try {
       const canonicalPath = realpathSync(candidate)
@@ -114,6 +114,23 @@ export function registerWindowHandlers(ctx: WindowContext): void {
         } catch {
           // A missing or inaccessible current download folder does not invalidate
           // a completed output recorded elsewhere in the queue database.
+        }
+      }
+
+      if (isRegularFile && typeof taskId === 'string') {
+        const record = database.getDownload(taskId)
+        if (record?.status === 'complete' && record.extras) {
+          const extras = JSON.parse(record.extras)
+          if (extras.transcodePath === candidate && typeof extras.ownedOutputRoot === 'string' && Array.isArray(extras.ownedOutputFiles)) {
+            const root = realpathSync(extras.ownedOutputRoot)
+            const rel = relative(root, canonicalPath)
+            const file = statSync(canonicalPath, { bigint: true })
+            if (rel && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel) &&
+              extras.ownedOutputFiles.some((entry: { path: string; dev: string; ino: string; size: string; birthtimeNs?: string }) =>
+                entry.path === rel && entry.dev === String(file.dev) && entry.ino === String(file.ino) &&
+                entry.size === String(file.size) && (!entry.birthtimeNs || entry.birthtimeNs === String(file.birthtimeNs))
+              )) return canonicalPath
+          }
         }
       }
 
@@ -152,9 +169,9 @@ export function registerWindowHandlers(ctx: WindowContext): void {
     }
   })
 
-  ipcMain.handle('open-file-location', async (_event, path: unknown) => {
+  ipcMain.handle('open-file-location', async (_event, path: unknown, taskId?: unknown) => {
     try {
-      const safePath = safeDownloadPath(path); if (!safePath) return { ok: false, error: 'File is outside the download folder' }
+      const safePath = safeDownloadPath(path, taskId); if (!safePath) return { ok: false, error: 'File is outside the download folder' }
       shell.showItemInFolder(safePath)
       return { ok: true }
     } catch (err) {
@@ -168,9 +185,9 @@ const BLOCKED_OPEN_EXTENSIONS = new Set([
   '.py', '.rb', '.pl', '.js', '.mjs', '.cjs', '.wsf', '.hta'
 ])
 
-  ipcMain.handle('open-file', async (_event, path: unknown) => {
+  ipcMain.handle('open-file', async (_event, path: unknown, taskId?: unknown) => {
     try {
-      const safePath = safeDownloadPath(path); if (!safePath) return { ok: false, error: 'File is outside the download folder' }
+      const safePath = safeDownloadPath(path, taskId); if (!safePath) return { ok: false, error: 'File is outside the download folder' }
       const lower = safePath.toLowerCase()
       for (const ext of BLOCKED_OPEN_EXTENSIONS) {
         if (lower.endsWith(ext)) {

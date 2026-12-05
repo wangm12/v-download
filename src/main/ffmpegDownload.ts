@@ -5,13 +5,15 @@ import { mkdirSync, existsSync } from 'fs'
 import { readFile, unlink } from 'fs/promises'
 import { dirname, extname, join } from 'path'
 import { tmpdir } from 'os'
+import { createInterface } from 'node:readline'
 import * as settings from './settings'
 import { terminateDownloadProcess, type DownloadProcess, type DownloadProgress } from './downloadTypes'
 import { DEFAULT_DIRECT_MEDIA_UA, parseMediaDurationSeconds } from './ytdlp'
-import { spawnManagedProcess } from './managedChildProcesses'
+import { finishManagedRecording, spawnManagedProcess } from './managedChildProcesses'
 import { isAdaptiveMediaInput } from './mediaResolver'
-import { selectAdaptiveVideoStreams, type DownloadQuality } from './downloadQuality'
+import { muxAudioLanguage, selectAdaptiveVideoStreams, type DownloadQuality } from './downloadQuality'
 import { probeMediaMetadata } from './ffprobe'
+import { HLS_INCOMPLETE_ERROR, HlsSegmentIntegrity } from './hlsIntegrity'
 
 const EXTRA_PATH_DIRS = [
   '/opt/homebrew/bin',
@@ -88,7 +90,7 @@ function parseFfmpegProgressLine(line: string): {
   const m = parseInt(timeM[2], 10)
   const s = parseFloat(timeM[3])
   const sec = h * 3600 + m * 60 + s
-  const spM = line.match(/speed=\s*(\S+)/)
+  const spM = line.match(/speed=\s*([\d.]+)x/i)
   const speedToken = spM ? spM[1].trim() : ''
 
   let bitrateKbits: number | null = null
@@ -106,11 +108,6 @@ function parseFfmpegProgressLine(line: string): {
   return { sec, speedToken, bitrateKbits }
 }
 
-/** ffmpeg `speed=4.2x` is relative to realtime, not link throughput. */
-function isRelativeRealtimeSpeed(token: string): boolean {
-  return /^[\d.]+\s*x$/i.test(token) || /^[\d.]+x$/i.test(token)
-}
-
 /** Turn output bitrate into a yt-dlp-style rate string for the UI / dock parser. */
 function formatBitrateAsDataRate(kbitsPerSec: number): string {
   if (!Number.isFinite(kbitsPerSec) || kbitsPerSec <= 0) return ''
@@ -120,18 +117,6 @@ function formatBitrateAsDataRate(kbitsPerSec: number): string {
   if (bytesPerSec >= mib) return `${(bytesPerSec / mib).toFixed(2)} MiB/s`
   if (bytesPerSec >= kib) return `${(bytesPerSec / kib).toFixed(1)} KiB/s`
   return `${Math.round(bytesPerSec)} B/s`
-}
-
-function displaySpeedForUi(speedToken: string, bitrateKbits: number | null): string {
-  if (speedToken && isRelativeRealtimeSpeed(speedToken)) {
-    if (bitrateKbits != null && bitrateKbits > 0) {
-      return formatBitrateAsDataRate(bitrateKbits)
-    }
-    return ''
-  }
-  if (speedToken) return speedToken
-  if (bitrateKbits != null && bitrateKbits > 0) return formatBitrateAsDataRate(bitrateKbits)
-  return ''
 }
 
 function formatEta(seconds: number): string {
@@ -165,9 +150,12 @@ export interface FfmpegOutputValidationResult {
   valid: boolean
   cancelled?: boolean
   error?: string
+  videoDimensions?: { width: number; height: number }
 }
 
 export interface FfmpegDirectDownloadProcess extends DownloadProcess {
+  finishRecording: () => boolean
+  finishedByUser: () => boolean
   /** Check container readability and expected stream presence before publishing. */
   validateOutput: (
     path: string,
@@ -261,7 +249,7 @@ export function downloadDirectMediaWithFfmpeg(options: FfmpegDirectDownloadOptio
 
   /** This is an HLS demuxer option; ordinary HTTP/DASH inputs do not accept it. */
   if (isHls) {
-    args.push('-http_persistent', '1')
+    args.push('-http_persistent', '1', '-seg_max_retry', String(HTTP_RECONNECT_MAX_RETRIES))
   }
 
   if (isHls) {
@@ -321,23 +309,23 @@ export function downloadDirectMediaWithFfmpeg(options: FfmpegDirectDownloadOptio
       // rather than silently publish a file missing content. Data streams are not media tracks.
       args.push('-map', '0:v?', '-map', '0:a?', '-map', '0:s?', '-map_metadata', '0', '-map_chapters', '0')
     }
-    if (outExt === 'mp4' && isHls) {
-      // Copy mux only — omit +faststart: moving moov to the head is an extra pass that hurts tail latency on long HLS.
-      args.push('-c', 'copy', '-bsf:a', 'aac_adtstoasc')
-    } else if (outExt === 'mp4') {
+    if (outExt === 'mp4' && !isHls) {
       args.push('-c', 'copy', '-movflags', '+faststart')
     } else {
+      // The MP4 muxer inserts aac_adtstoasc for ADTS AAC, leaving AC-3 and other audio untouched.
       args.push('-c', 'copy')
     }
   }
 
+  const language = options.streamMaps && muxAudioLanguage(options.selection?.audioLanguage)
+  if (language) args.push('-metadata:s:a:0', `language=${language}`)
   args.push('-max_muxing_queue_size', '4096')
   if (outputMuxer) args.push('-f', outputMuxer)
   args.push(outputPath)
   mkdirSync(dirname(outputPath), { recursive: true })
 
   const proc = spawnManagedProcess(ffmpegPath, args, {
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: [process.platform === 'win32' && isHls ? 'pipe' : 'ignore', 'pipe', 'pipe'],
     env: buildSpawnEnv(),
     detached: process.platform !== 'win32'
   })
@@ -352,6 +340,9 @@ export function downloadDirectMediaWithFfmpeg(options: FfmpegDirectDownloadOptio
   let stderrBuf = ''
   let lastEmit = 0
   let knownDuration = durationSec != null && durationSec > 0 ? durationSec : 0
+  let isLive = false
+  const hlsIntegrity = new HlsSegmentIntegrity()
+  let finishRequested = false
 
   const emitFromLine = (line: string) => {
     const parsed = parseFfmpegProgressLine(line)
@@ -360,12 +351,13 @@ export function downloadDirectMediaWithFfmpeg(options: FfmpegDirectDownloadOptio
     const dur = knownDuration > 1 ? knownDuration : 0
     let percent: number
     let eta = ''
-    if (dur > 0) {
+    const realtimeMultiplier = Number(parsed.speedToken)
+    if (dur > 0 && !isLive) {
       percent = Math.min(99, Math.max(0, (100 * parsed.sec) / dur))
       const remain = dur - parsed.sec
-      if (remain > 0) eta = formatEta(remain)
+      if (remain > 0 && realtimeMultiplier > 0) eta = formatEta(remain / realtimeMultiplier)
     } else {
-      percent = 1
+      percent = 0
     }
 
     const now = Date.now()
@@ -374,47 +366,54 @@ export function downloadDirectMediaWithFfmpeg(options: FfmpegDirectDownloadOptio
 
     onProgress({
       percent,
-      speed: displaySpeedForUi(parsed.speedToken, parsed.bitrateKbits),
+      speed: formatBitrateAsDataRate((parsed.bitrateKbits ?? 0) * realtimeMultiplier),
       eta,
       downloaded: '',
       total: '',
-      phase: wantsMp3 ? 'audio' : 'video'
+      phase: isLive ? 'live' : dur <= 0 ? 'indeterminate' : wantsMp3 ? 'audio' : 'video'
     })
   }
 
-  const drain = (chunk: Buffer) => {
-    const text = chunk.toString()
-    stderrBuf = `${stderrBuf}${text}`.slice(-64 * 1024)
-    for (const line of text.split(/\r\n|\n|\r/)) {
-      const headerDuration = parseMediaDurationSeconds(line)
-      if (headerDuration && headerDuration > knownDuration) knownDuration = headerDuration
-      if (line.includes('time=')) {
-        emitFromLine(line)
-      }
-    }
+  const readEngineLine = (line: string) => {
+    stderrBuf = `${stderrBuf}\n${line}`.slice(-64 * 1024)
+    if (isHls && /^\s*Duration:\s*N\/A\b/i.test(line)) isLive = true
+    if (isHls) hlsIntegrity.observe(line)
+    const headerDuration = parseMediaDurationSeconds(line)
+    if (headerDuration && headerDuration > knownDuration) knownDuration = headerDuration
+    if (line.includes('time=')) emitFromLine(line)
   }
 
-  proc.stdout?.on('data', drain)
-  proc.stderr?.on('data', drain)
+  if (proc.stderr) createInterface({ input: proc.stderr }).on('line', readEngineLine)
 
   const validateOutput: FfmpegDirectDownloadProcess['validateOutput'] = async (path, expectation, signal) => {
+    if (!isLive && hlsIntegrity.hasSkippedSelectedSegment) return { valid: false, error: HLS_INCOMPLETE_ERROR }
     const probe = await probeMediaMetadata(ffprobeExecutable(ffmpegPath), [
-      '-v', 'error', '-show_entries', 'stream=codec_type', '-of', 'json', path
+      '-v', 'error', '-show_entries', 'stream=codec_type,width,height', '-of', 'json', path
     ], { stdio: ['ignore', 'pipe', 'pipe'], env: buildSpawnEnv(), detached: process.platform !== 'win32' }, signal,
     (_child, stop) => { stopActiveChild = stop; termination = null })
     if (!probe.ok) return { valid: false, cancelled: probe.cancelled, error: probe.error }
-    const result = probe.metadata as { streams?: Array<{ codec_type?: unknown }> } | null
-    const streamTypes = Array.isArray(result?.streams)
-      ? result.streams.flatMap((stream) => typeof stream?.codec_type === 'string' ? [stream.codec_type.toLowerCase()] : [])
-      : []
+    const result = probe.metadata as { streams?: Array<{ codec_type?: string; width?: number; height?: number }> } | null
+    const streams = Array.isArray(result?.streams) ? result.streams : []
+    const streamTypes = streams.flatMap((stream) => typeof stream.codec_type === 'string' ? [stream.codec_type.toLowerCase()] : [])
     const expected = expectedStreamClass(expectation.format, expectation.mediaType)
-    return streamTypes.includes(expected) ? { valid: true } : {
+    if (!streamTypes.includes(expected)) return {
       valid: false,
       error: `FFmpeg output is missing the expected ${expected} stream${streamTypes.length ? ` (found ${[...new Set(streamTypes)].join(', ')})` : ''}`
     }
+    if (options.streamMaps && streamTypes.filter((type) => ['audio', 'video', 'subtitle'].includes(type)).length < options.streamMaps.length) {
+      return { valid: false, error: 'FFmpeg output is missing a selected media track.' }
+    }
+    const video = streams.find((stream) => stream.codec_type === 'video' && Number(stream.width) > 0 && Number(stream.height) > 0)
+    return { valid: true, ...(video?.width && video.height ? { videoDimensions: { width: video.width, height: video.height } } : {}) }
   }
 
   const downloadProcess: FfmpegDirectDownloadProcess = {
+    finishRecording: () => {
+      if (!isLive || finishRequested || termination) return false
+      finishRequested = finishManagedRecording(proc, 'ffmpeg')
+      return finishRequested
+    },
+    finishedByUser: () => finishRequested,
     process: proc as ChildProcess,
     onProgress: (cb: (progress: DownloadProgress) => void) => {
       onProgress = cb
@@ -441,7 +440,7 @@ export function shouldTryStreamThumbnail(mediaType: string | undefined, url: str
   const likeM3u8 = /\.m3u8(\?|#|$)/i.test(url)
   if (!mt && !likeM3u8) return false
   if (mt === 'jpeg' || mt === 'jpg' || mt === 'png' || mt === 'webp' || mt === 'mp3' || mt === 'm4a') return false
-  if (likeM3u8) return true
+  if (likeM3u8 || mt === 'hls') return false
   return isFfmpegDirectMediaEligible(mediaType, url)
 }
 

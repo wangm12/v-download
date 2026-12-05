@@ -1,3 +1,4 @@
+import { FinishRecordingButton } from './FinishRecordingButton'
 import { useEffect, useRef, useState } from 'react'
 import {
   FolderOpen,
@@ -28,7 +29,7 @@ import {
   revealFolderLabel
 } from './downloadInspectorPresentation'
 import { useTranslation } from 'react-i18next'
-import { getStatusTone } from './statusPresentation'
+import { getStatusTone, indeterminatePhase, requestedQualityLabel } from './statusPresentation'
 import { CapturedMediaDetails } from './CapturedMediaDetails'
 
 type TranscodePresetId = 'mp3' | 'aac' | 'opus' | 'flac' | 'wav' | 'mp4' | 'h265' | 'vp9'
@@ -138,8 +139,9 @@ function InspectorDetailBody({
     status: 'started' | 'progress' | 'complete' | 'error'
     percent: number
     error?: string
+    filePath?: string
   } | null>(null)
-  const { id, title, format, quality, status, progress, speed, eta, phase, thumbnail, duration, channel, error, error_code, file_path, file_size, url } =
+  const { id, title, format, status, progress, speed, eta, phase, thumbnail, duration, channel, error, error_code, file_path, file_size, url } =
     download
   const recoveryAction = error_code ? DOWNLOAD_ERROR_ACTIONS[error_code] : null
 
@@ -147,25 +149,41 @@ function InspectorDetailBody({
   const btnPrimary = 'v-button-primary w-full'
   const btnSecondary = 'v-button-secondary w-full'
   const formatLabel = format === 'video' ? t('format.video') : format === 'audio' ? t('format.audio') : format
+  const qualityLabel = requestedQualityLabel(download, t)
   const statCells = getInspectorStatCells({
     durationLabel: duration != null && duration > 0 ? formatDuration(duration) : null,
     sizeLabel: file_size != null && file_size > 0 ? formatFileSize(file_size) : null,
-    formatLabel: [formatLabel, quality].filter(Boolean).join(' · ') || null
+    formatLabel: [formatLabel, qualityLabel].filter(Boolean).join(' · ') || null
   })
   const isTranscoding = transcodeState?.status === 'started' || transcodeState?.status === 'progress'
 
   useEffect(() => {
-    setTranscodeState(null)
-    const unsubscribe = window.api?.onTranscodeProgress?.((event) => {
+    let active = true
+    let receivedEvent = false
+    const unsubscribe = window.api.onTranscodeProgress((event) => {
       if (event.id !== id) return
-      setTranscodeState({
-        status: event.status,
-        percent: event.percent,
-        error: event.error,
-      })
+      receivedEvent = true
+      setTranscodeState(event)
     })
-    return unsubscribe
+    void window.api.getTranscodeProgress(id).then(({ data }) => {
+      if (active && !receivedEvent) setTranscodeState(data)
+    }).catch(() => { /* Later progress events remain authoritative. */ })
+    return () => { active = false; unsubscribe() }
   }, [id])
+
+  const [fileError, setFileError] = useState('')
+  const convertedPath = transcodeState?.filePath || download.transcodePath
+
+  const showConvertedFile = async (reveal: boolean) => {
+    if (!convertedPath) return
+    setFileError('')
+    try {
+      const result = await (reveal ? window.api.openFileLocation : window.api.openFile)(convertedPath, id)
+      if (!result.ok) setFileError(result.error || t('ui.actionFailed'))
+    } catch (error) {
+      setFileError(error instanceof Error ? error.message : t('ui.actionFailed'))
+    }
+  }
 
   const startTranscode = async () => {
     if (isTranscoding || !file_path || !window.api?.transcodeDownload) return
@@ -201,13 +219,16 @@ function InspectorDetailBody({
       {statCells.length > 0 && <dl className="flex flex-wrap gap-x-5 gap-y-2">
         {statCells.map((cell) => <div key={cell.label}><dt className="text-xs text-muted-foreground">{t(cell.label === 'Duration' ? 'inspector.duration' : cell.label === 'Size' ? 'inspector.size' : 'inspector.format')}</dt><dd className="mt-1 text-xs font-medium tabular-nums">{cell.value}</dd></div>)}
       </dl>}
-      {status === 'downloading' && <div><div className="mb-2 h-1.5 overflow-hidden rounded-full bg-control"><div className="h-full rounded-full bg-progress transition-all duration-300" style={{ width: `${progress}%` }} /></div>
-        <p className="text-xs tabular-nums text-muted-foreground">{phase ? `${t(`status.${phase}`)} · ` : ''}{Math.round(progress)}%{speed ? ` · ${speed}` : ''}{eta && eta !== '00:00' && eta !== '0:00' ? ` · ${t('queue.eta', { eta })}` : ''}</p>
+      {download.width && download.height ? <p className="text-xs text-muted-foreground">{t('status.dimensions')} · {download.width} × {download.height}</p> : null}
+      {status === 'downloading' && <div>{!indeterminatePhase(phase) && <div className="mb-2 h-1.5 overflow-hidden rounded-full bg-control"><div className="h-full rounded-full bg-progress transition-all duration-300" style={{ width: `${progress}%` }} /></div>}
+        <p className="text-xs tabular-nums text-muted-foreground">{[phase ? t(`status.${phase}`) : '', !indeterminatePhase(phase) ? `${Math.round(progress)}%` : '', speed, eta && !['00:00', '0:00'].includes(eta) ? t('queue.eta', { eta }) : ''].filter(Boolean).join(' · ')}</p>
       </div>}
       {status === 'error' && error_code && <p className="text-xs leading-relaxed text-muted-foreground" role="status">{t(error_code === 'ACCESS_DENIED' ? 'capture.accessDenied' : error_code === 'STORAGE_UNAVAILABLE' ? 'ui.recoveryStorage' : recoveryAction === 'open-settings' ? 'inspector.recoverySettings' : recoveryAction === 'sync-cookies' ? 'inspector.recoveryCookies' : recoveryAction === 'open-source' ? 'inspector.recoverySource' : 'inspector.recoveryRetry')}</p>}
       <div className="space-y-2">
         {status === 'complete' && file_path && <><button type="button" className={btnPrimary} onClick={() => actions.openFile(file_path)}><File className="h-4 w-4" aria-hidden />{t('inspector.openFile')}</button><button type="button" className={btnSecondary} onClick={() => actions.openFolder(file_path)}><FolderOpen className="h-4 w-4" aria-hidden />{t(folderLabel === 'Reveal in Finder' ? 'inspector.revealFinder' : 'inspector.revealFolder')}</button></>}
         {status === 'complete' && !file_path && <button type="button" className={btnPrimary} onClick={() => actions.downloadAgain(download)}><DownloadAgainIcon className="h-4 w-4" aria-hidden />{t('inspector.downloadAgain')}</button>}
+        {status === 'downloading' && phase === 'live' && <FinishRecordingButton id={id} />}
+        {status === 'downloading' && (phase === 'live' || phase === 'live-uncontrolled') && <p className="text-xs text-muted-foreground">{t('status.livePause')} {phase === 'live-uncontrolled' && t('status.liveUncontrolled')}</p>}
         {status === 'downloading' && <button type="button" className={btnPrimary} onClick={() => actions.pause(id)}><Pause className="h-4 w-4" aria-hidden />{t('inspector.pause')}</button>}
         {status === 'paused' && <button type="button" className={btnPrimary} onClick={() => actions.retry(id)}><Play className="h-4 w-4" aria-hidden />{t('inspector.resume')}</button>}
         {status === 'queued' && <button type="button" className={btnSecondary} onClick={() => actions.cancel(id)}>{t('inspector.cancel')}</button>}
@@ -232,6 +253,11 @@ function InspectorDetailBody({
       </details>}
       {isTranscoding && <p className="text-xs" role="status">{t('inspector.converting', { percent: Math.round(transcodeState?.percent ?? 0) })}</p>}
       {transcodeState?.status === 'complete' && <p className="text-xs text-success" role="status">{t('inspector.convertedCreated')}</p>}
+      {convertedPath && <div className="space-y-2">
+        <button type="button" className={btnSecondary} onClick={() => void showConvertedFile(false)}>{t('status.convertedFile')}</button>
+        <button type="button" className={btnSecondary} onClick={() => void showConvertedFile(true)}>{t('status.convertedFolder')}</button>
+        {fileError && <p role="alert" className="text-xs text-error">{fileError}</p>}
+      </div>}
       {transcodeState?.status === 'error' && transcodeState.error && <p className="text-xs text-error" role="alert">{transcodeState.error}</p>}
       {status !== 'queued' && <div className="mt-auto flex justify-end border-t border-divider-subtle pt-2"><ActionMenu actions={[
         ...(status === 'complete' && file_path ? [{ label: t('inspector.downloadAgain'), onSelect: () => actions.downloadAgain(download) }] : []),

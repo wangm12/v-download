@@ -1,17 +1,27 @@
 document.addEventListener('DOMContentLoaded', () => {
   showLastDownloadError()
   initializeDownloadPlans()
-  chrome.runtime.sendMessage({ type: 'GET_MEDIA' }, (response) => {
-    const { media = [], tabUrl = '', tabTitle = '' } = response || {}
-    renderMedia(media, tabUrl, tabTitle, response?.capture || null)
-    if (chrome.runtime.lastError || response?.error) {
-      const empty = document.getElementById('empty')
-      const message = empty?.querySelector('p')
-      const hint = empty?.querySelector('.hint')
-      if (message) message.textContent = response?.error || 'Could not read media from this tab. Reopen the popup to retry.'
-      if (hint) hint.style.display = 'none'
-    }
-  })
+  const refresh = document.getElementById('refresh-media')
+  function loadMedia() {
+    refresh.disabled = true
+    chrome.runtime.sendMessage({ type: 'GET_MEDIA' }, (response) => {
+      refresh.disabled = false
+      const status = document.getElementById('send-status')
+      if (chrome.runtime.lastError || !response || response.error) {
+        status.textContent = response?.error || 'Could not read media. Refresh media to retry.'
+        return
+      }
+      const list = document.getElementById('list')
+      const previousSelection = list.dataset.page === response.tabUrl && list.dataset.selectionEdited === 'true'
+        ? new Set([...list.querySelectorAll('input:checked')].map((checkbox) => checkbox.dataset.key)) : null
+      list.dataset.page = response.tabUrl
+      list.dataset.selectionEdited = String(previousSelection !== null)
+      status.textContent = ''
+      renderMedia(response.media, response.tabUrl, response.tabTitle, response.capture, previousSelection)
+    })
+  }
+  refresh.addEventListener('click', loadMedia)
+  loadMedia()
 })
 
 const ERROR_TTL_MS = 10 * 60 * 1000
@@ -64,7 +74,7 @@ function showLastDownloadError() {
   })
 }
 
-function renderMedia(media, tabUrl, tabTitle, capture = null) {
+function renderMedia(media, tabUrl, tabTitle, capture = null, previousSelection = null) {
   const patterns = globalThis.VDownloadMediaPatterns
   media = patterns.mergeCandidates(media)
   if (typeof patterns.classifyMediaRole === 'function') {
@@ -130,7 +140,8 @@ function renderMedia(media, tabUrl, tabTitle, capture = null) {
 
     const checkbox = document.createElement('input')
     checkbox.type = 'checkbox'
-    checkbox.checked = !capture && item.role === 'main'
+    checkbox.dataset.key = patterns.candidateKey(item)
+    checkbox.checked = previousSelection ? previousSelection.has(checkbox.dataset.key) : !capture && item.role === 'main'
     checkbox.id = `media-${index}`
     checkbox.dataset.index = index
 
@@ -172,11 +183,30 @@ function renderMedia(media, tabUrl, tabTitle, capture = null) {
     meta.appendChild(roleBadge)
     meta.appendChild(domain)
     meta.appendChild(typeBadge)
+    if (item.sourceContext?.frameId > 0 && item.sourceContext.documentUrl) {
+      const frame = document.createElement('span')
+      frame.textContent = 'Frame · ' + new URL(item.sourceContext.documentUrl).hostname
+      frame.title = item.sourceContext.documentUrl
+      meta.appendChild(frame)
+    }
     meta.appendChild(size)
     meta.appendChild(confidence)
     info.appendChild(name)
     info.appendChild(meta)
-    appendMediaDetails(info, item, tabUrl)
+    appendMediaDetails(info, item, tabUrl, (inspection) => {
+      item.inspection = inspection
+      if (inspection.kind !== 'hls-master' && inspection.kind !== 'hls-media') return
+      const classified = patterns.classifyMediaRole(media, { pageTitle: tabTitle, pageUrl: tabUrl })
+      for (const [rowIndex, row] of [...list.children].entries()) {
+        const candidate = classified[rowIndex]
+        const badge = row.querySelector('.media-role')
+        badge.className = `media-role role-${candidate.role}`
+        badge.textContent = candidate.inspection?.kind === 'hls-master' ? 'Master playlist'
+          : candidate.inspection?.kind === 'hls-media' ? 'Media playlist' : patterns.roleLabel(candidate.role)
+        if (!capture && list.dataset.selectionEdited !== 'true') row.querySelector('input').checked = candidate.role === 'main'
+      }
+      updateSelectionUi()
+    })
 
     const singleDownloadBtn = document.createElement('button')
     singleDownloadBtn.type = 'button'
@@ -207,6 +237,7 @@ function renderMedia(media, tabUrl, tabTitle, capture = null) {
     if (status) status.textContent = `Sending ${items.length} item${items.length === 1 ? '' : 's'}…`
     downloadBtn.textContent = 'Sending…'
     inFlight = true
+    document.getElementById('refresh-media').disabled = true
     downloadBtn.disabled = true
 
     chrome.runtime.sendMessage(
@@ -224,6 +255,7 @@ function renderMedia(media, tabUrl, tabTitle, capture = null) {
           inFlight = false
           downloadBtn.disabled = false
           if (chrome.runtime.lastError || !response?.ok) {
+            document.getElementById('refresh-media').disabled = false
             if (status) status.textContent = response?.error || 'Could not continue the original task. Reopen the popup to retry.'
             downloadBtn.textContent = 'Retry replacement'
           } else {
@@ -245,6 +277,7 @@ function renderMedia(media, tabUrl, tabTitle, capture = null) {
           const msg = (response?.error || 'The app did not accept every item.') + categoryText + detail + ' Retry the selected items.'
           if (status) status.textContent = msg
           downloadBtn.disabled = false
+          document.getElementById('refresh-media').disabled = false
           inFlight = false
           downloadBtn.textContent = 'Retry selected'
           pendingRetryItems = failed.map((index) => items[index - 1]).filter(Boolean)
@@ -259,6 +292,7 @@ function renderMedia(media, tabUrl, tabTitle, capture = null) {
   }
 
   const updateSelectionUi = () => {
+    if (inFlight) return
     pendingRetryItems = []
     const rows = list.querySelectorAll('.media-item')
     rows.forEach((row) => {
@@ -272,10 +306,14 @@ function renderMedia(media, tabUrl, tabTitle, capture = null) {
   }
 
   list.querySelectorAll('input[type="checkbox"]').forEach((cb) => {
-    cb.addEventListener('change', updateSelectionUi)
+    cb.addEventListener('change', () => {
+      list.dataset.selectionEdited = 'true'
+      updateSelectionUi()
+    })
   })
 
   selectAllBtn.onclick = () => {
+    list.dataset.selectionEdited = 'true'
     list.querySelectorAll('input[type="checkbox"]').forEach((cb) => {
       cb.checked = true
     })
@@ -283,6 +321,7 @@ function renderMedia(media, tabUrl, tabTitle, capture = null) {
   }
 
   deselectAllBtn.onclick = () => {
+    list.dataset.selectionEdited = 'true'
     list.querySelectorAll('input[type="checkbox"]').forEach((cb) => {
       cb.checked = false
     })
@@ -290,6 +329,9 @@ function renderMedia(media, tabUrl, tabTitle, capture = null) {
   }
 
   updateSelectionUi()
+  if (!capture && !previousSelection && media.filter((item) => item.type === 'hls').length > 1 && !media.some((item) => item.role === 'main')) {
+    document.getElementById('send-status').textContent = 'Select the playlist you want. Inspect a playlist to see its linked qualities.'
+  }
   if (confirmation) confirmation.onchange = updateSelectionUi
 
   downloadBtn.onclick = () => {
@@ -301,12 +343,12 @@ function renderMedia(media, tabUrl, tabTitle, capture = null) {
   }
 }
 
-function appendMediaDetails(container, item, tabUrl) {
+function appendMediaDetails(container, item, tabUrl, onInspection) {
   const details = document.createElement('details')
   details.className = 'candidate-details'
   details.addEventListener('click', (event) => event.stopPropagation())
   const summary = document.createElement('summary')
-  summary.textContent = 'Details / Inspect'
+  summary.textContent = item.type === 'hls' ? 'Inspect playlist and qualities' : 'Details / Inspect'
   details.appendChild(summary)
   const paragraph = (value) => { const p = document.createElement('p'); p.textContent = value; return p }
   details.appendChild(paragraph(`Detected via ${item.source || 'browser observation'}${item.mime || item.mimeType ? ` · ${item.mime || item.mimeType}` : ''}. Match score is a heuristic, not verified quality.`))
@@ -330,6 +372,7 @@ function appendMediaDetails(container, item, tabUrl) {
         return
       }
       const data = response.data
+      onInspection(data)
       const rows = [paragraph(`Inspected now: ${data.kind} · Duration: ${data.duration ? data.duration.toFixed(1) + 's' : 'unknown'}`)]
       for (const stream of data.streams || []) rows.push(paragraph(`${stream.kind}: ${stream.codec || 'codec unknown'}${stream.kind === 'video' ? ` · ${stream.height ? `${stream.width || '?'}×${stream.height}` : 'resolution unknown'} · ${stream.fps ? stream.fps.toFixed(2) + ' fps' : 'fps unknown'}` : ''}${stream.language ? ` · ${stream.language}` : ''}`))
       if (!data.streams?.length) rows.push(paragraph('Tracks / resolution / codecs: unknown'))

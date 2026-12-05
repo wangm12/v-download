@@ -167,7 +167,9 @@
 
       if (!getCardVideoUrl(card)) continue
 
-      const menuBtn = card.querySelector('button[aria-label="More actions"]')
+      const menuBtn = card.querySelector('#menu button[aria-haspopup], ytd-menu-renderer button, yt-menu-renderer button, button[aria-haspopup="menu"]')
+        || card.querySelector('button[aria-label="更多操作"], button[aria-label="更多動作"], button[aria-label="更多动作"]')
+        || card.querySelector('button[aria-label="More actions"]')
         || card.querySelector('button[aria-label="Action menu"]')
       if (!menuBtn) continue
 

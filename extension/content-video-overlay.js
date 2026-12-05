@@ -9,9 +9,6 @@
   const LIST_MODE_KEY = 'vdownload_overlay_list_mode'
   const DENSE_OVERLAY_MIN = 3
 
-  // Query params to keep when building dedup key (original URL always used for download)
-  const QUERY_WHITELIST = new Set(['token', 'sig', 'signature', 'expires', 'expire', 'key', 'id'])
-
   const SVG_DOWNLOAD = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>`
   const SVG_VIDEO = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>`
 
@@ -242,9 +239,9 @@
 
   function eligibleOverlayVideos() {
     const videos = []
-    for (const video of document.querySelectorAll('video')) {
+    for (const video of visibleVideos) {
       const state = videoState.get(video)
-      if (state && state.isInViewport && state.hasReliableCandidate) videos.push(video)
+      if (state?.hasReliableCandidate) videos.push(video)
     }
     return videos
   }
@@ -292,6 +289,7 @@
 
   function primaryOverlayVideo() {
     const eligible = eligibleOverlayVideos()
+    if (eligible.length < DENSE_OVERLAY_MIN) return null
     const videos = eligible.map((video) => ({
       id: video,
       area: visibleOverlayArea(video),
@@ -301,7 +299,6 @@
     if (typeof PL?.pickPrimaryOverlay === 'function') {
       return PL.pickPrimaryOverlay({ videos }, DENSE_OVERLAY_MIN)
     }
-    if (eligible.length < DENSE_OVERLAY_MIN) return null
     if (hoveredOverlayVideo && eligible.includes(hoveredOverlayVideo) && overlayTargetVisible(hoveredOverlayVideo)) {
       return hoveredOverlayVideo
     }
@@ -318,29 +315,11 @@
   }
 
   function refreshDenseOverlays() {
-    for (const video of document.querySelectorAll('video')) {
-      const state = videoState.get(video)
-      if (!state) continue
-      if (typeof state.revealButton === 'function') state.revealButton()
-    }
+    const primary = primaryOverlayVideo()
+    for (const video of visibleVideos) videoState.get(video)?.revealButton(primary)
   }
 
   // ── URL helpers ──────────────────────────────────────────────────────────
-
-  function normalizeUrlForDedup(rawUrl) {
-    try {
-      const u = new URL(rawUrl)
-      u.hash = ''
-      const keep = new URLSearchParams()
-      for (const [k, v] of u.searchParams) {
-        if (QUERY_WHITELIST.has(k.toLowerCase())) keep.set(k, v)
-      }
-      u.search = keep.toString()
-      return u.toString()
-    } catch {
-      return rawUrl
-    }
-  }
 
   function getListMode() {
     try {
@@ -385,7 +364,7 @@
   function buildOptions(video, sniffed, videoLoadTime, listMode) {
     const shared = globalThis.VDownloadMediaPatterns
     sniffed = shared && shared.mergeCandidates ? shared.mergeCandidates(sniffed) : (sniffed || [])
-    const relevant = shared && typeof shared.filterSniffedForOverlay === 'function'
+    const relevant = listMode !== 'all' && shared && typeof shared.filterSniffedForOverlay === 'function'
       ? shared.filterSniffedForOverlay(sniffed, videoLoadTime)
       : sniffed
     const seen = new Map() // dedup key → original entry
@@ -486,6 +465,7 @@
 
   function identityOptionLabel(item) {
     const type = String(item.type || '').toUpperCase()
+    if (type === 'HLS' || type === 'DASH') return `${type} · ${item.displayTitle}`
     if (item.role === 'main') return `Main · ${type}`
     if (item.role === 'variant') return `Other playlist · ${type}`
     if (item.role === 'preview') return `Preview · ${type}`
@@ -498,7 +478,7 @@
   function applyIdentity(options, listMode) {
     const shared = globalThis.VDownloadMediaPatterns
     if (!shared || typeof shared.classifyMediaRole !== 'function') return options
-    const labeled = shared.classifyMediaRole(options, { pageTitle: document.title, pageUrl: location.href })
+    const labeled = shared.classifyMediaRole(options, { pageTitle: document.title, pageUrl: location.href, frameScoped: true })
     const visible = listMode === 'smart' && typeof shared.selectSmartOverlayMedia === 'function'
       ? shared.selectSmartOverlayMedia(labeled)
       : labeled
@@ -608,7 +588,7 @@
 
   function sniffedFingerprint(media) {
     return (media || [])
-      .map((m) => `${m.type || ''}|${normalizeUrlForDedup(m.url || '')}|${m.timestamp || 0}`)
+      .map((m) => `${m.type || ''}|${m.url}|${m.timestamp || 0}`)
       .sort()
       .join('\n')
   }
@@ -718,9 +698,7 @@
           if (clickedOpt.source === 'element') return clickedOpt
           try {
             const resp = await fetchFrameMediaSnapshot({ force: true })
-            const media = globalThis.VDownloadMediaPatterns?.filterSniffedForOverlay
-              ? globalThis.VDownloadMediaPatterns.filterSniffedForOverlay(resp.media || [], videoLoadTime)
-              : (resp.media || [])
+            const media = resp.media || []
             const picked = globalThis.VDownloadMediaPatterns?.pickRefreshedSniffedCandidate
               ? globalThis.VDownloadMediaPatterns.pickRefreshedSniffedCandidate(clickedOpt, media)
               : clickedOpt
@@ -734,7 +712,7 @@
               sourceContext: picked.sourceContext || clickedOpt.sourceContext
             }
           } catch {
-            return clickedOpt
+            return null
           }
         }
 
@@ -757,11 +735,13 @@
             // anchor.click() can consume Chrome's transient user activation.
             const surfacedWake = typeof wakeFromGesture === 'function' ? wakeFromGesture() === true : false
 
-            // A refresh can race with a player transition and briefly return
-            // no candidates. The row already contains a validated URL, so
-            // keep sending that candidate instead of waking the app and then
-            // silently abandoning the click.
-            const latestOpt = await getLatestSniffedOption(clickedOpt) || clickedOpt
+            const latestOpt = await getLatestSniffedOption(clickedOpt)
+            if (!latestOpt) {
+              itemStates.set(key, 'error')
+              row._ytdlSetState('error', 'Source changed. Reopen the media list.')
+              flashButton(btn, 'vdl-error')
+              return
+            }
             const item = globalThis.VDownloadMediaPatterns.mediaItemForDownload(latestOpt)
             const send = (candidate) => new Promise((resolve) => {
               const urlKey = globalThis.VDownloadMediaPatterns.candidateKey(candidate)
@@ -816,7 +796,7 @@
           ? (listMode === 'all'
               ? 'All mode: showing more stream candidates; pick manually.'
               : 'Page stream — downloading via sniffed address')
-          : 'This video uses encrypted streaming. Use the toolbar popup to pick media.'
+          : 'The player exposes a temporary media URL. Play the video and refresh the toolbar media list.'
         panel.appendChild(note)
       }
 
@@ -973,6 +953,7 @@
     const btn = document.createElement('button')
     btn.className = 'vdl-overlay-btn vdl-hidden'
     btn.setAttribute('aria-label', 'Download with V-Download')
+    btn.tabIndex = -1
     btn.setAttribute('aria-hidden', 'true')
     btn.title = 'Download with V-Download'
     btn.innerHTML = SVG_DOWNLOAD
@@ -1058,9 +1039,10 @@
     function hideButton() {
       btn.classList.remove('vdl-visible')
       btn.classList.add('vdl-hidden')
+      btn.tabIndex = -1
       btn.setAttribute('aria-hidden', 'true')
     }
-    function revealButton() {
+    function revealButton(primary) {
       updateMotionEligibility()
       startMotionLoop()
       if (!hasReliableCandidate || !isInViewport || suppressed) {
@@ -1076,13 +1058,14 @@
         hideButton()
         return
       }
-      const primary = primaryOverlayVideo()
+      if (primary === undefined) primary = primaryOverlayVideo()
       if (primary != null && primary !== video) {
         hideButton()
         return
       }
       btn.classList.remove('vdl-hidden')
       btn.classList.add('vdl-visible')
+      btn.tabIndex = 0
       btn.removeAttribute('aria-hidden')
     }
     function trackMotion() {
@@ -1159,7 +1142,9 @@
       candidateRefreshTimer = null
     }
 
-    let videoLoadTime = Date.now()
+    let videoLoadTime = 0
+    const sourceUrl = () => video.currentSrc || video.src || video.querySelector('source')?.src || ''
+    let previousSourceUrl = sourceUrl()
     const currentFingerprint = () =>
       [
         video.currentSrc || '',
@@ -1169,7 +1154,9 @@
         video.videoHeight || 0
       ].join('|')
     const onSourceChange = () => {
-      videoLoadTime = Date.now()
+      const nextSourceUrl = sourceUrl()
+      if (nextSourceUrl && previousSourceUrl && nextSourceUrl !== previousSourceUrl) videoLoadTime = Date.now()
+      if (nextSourceUrl) previousSourceUrl = nextSourceUrl
       lastVideoFingerprint = currentFingerprint()
       if (activePanel && activePanelVideo === video) {
         closeActivePanel()
@@ -1208,8 +1195,6 @@
       const fp = currentFingerprint()
       if (fp !== lastVideoFingerprint) {
         lastVideoFingerprint = fp
-        videoLoadTime = Date.now()
-        // Stream switched (e.g. ad -> main content): drop stale panel options.
         if (activePanel && activePanelVideo === video) {
           closeActivePanel()
         }

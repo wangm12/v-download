@@ -9,7 +9,7 @@ import { formatDuration } from '@/utils/format'
 import { collectionPickerLabel } from '@/utils/collectionPicker'
 import { useDialogFocus } from '@/hooks/useDialogFocus'
 import { applySelectionClick, clearSelection, isEditableTarget, isSelectAllShortcut, selectAllInOrder } from '@/utils/selection'
-import { AnimatedList } from './reactbits/AnimatedList'
+import { PickerList } from './PickerList'
 import { useTranslation } from 'react-i18next'
 import { DialogShell } from './ui'
 
@@ -22,6 +22,7 @@ export interface CollectionPickerDialogProps {
 
 export function CollectionPickerDialog({ sourceUrl, settings, onClose, onQueued }: CollectionPickerDialogProps) {
   const { t } = useTranslation()
+  const [initiallyExpandedOptions] = useState(() => window.matchMedia('(min-width: 640px) and (min-height: 640px)').matches)
   const [downloadOptions, setDownloadOptions] = useState(() => initialDownloadDraft(settings))
   const [list, setList] = useState<PlaylistListResult | null>(null)
   const [loading, setLoading] = useState(true)
@@ -29,7 +30,7 @@ export function CollectionPickerDialog({ sourceUrl, settings, onClose, onQueued 
   const [error, setError] = useState('')
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [selectionAnchor, setSelectionAnchor] = useState<string | null>(null)
-  const dialogRef = useDialogFocus<HTMLDivElement>(onClose)
+  const dialogRef = useDialogFocus<HTMLDivElement>(() => { if (!busy) onClose() })
 
   const platformLabel = useMemo(() => collectionPickerLabel(sourceUrl), [sourceUrl])
 
@@ -41,9 +42,9 @@ export function CollectionPickerDialog({ sourceUrl, settings, onClose, onQueued 
   }, [list?.playlistTitle, platformLabel, t])
 
 
-  const loadList = useCallback(async () => {
+  const loadList = useCallback(async (requestId: string) => {
     if (!window.api?.listPlaylistEntries) throw new Error('listPlaylistEntries is not available')
-    const res = await window.api.listPlaylistEntries(sourceUrl)
+    const res = await window.api.listPlaylistEntries(sourceUrl, requestId)
     if (res?.error) throw new Error(res.error)
     const data = res?.data as PlaylistListResult | undefined
     if (!data) throw new Error('No list data returned')
@@ -52,6 +53,8 @@ export function CollectionPickerDialog({ sourceUrl, settings, onClose, onQueued 
 
   useEffect(() => {
     let alive = true
+    let pending = true
+    const requestId = crypto.randomUUID()
     ;(async () => {
       setLoading(true)
       setError('')
@@ -59,23 +62,25 @@ export function CollectionPickerDialog({ sourceUrl, settings, onClose, onQueued 
       setSelected(new Set())
       setSelectionAnchor(null)
       try {
-        const data = await loadList()
+        const data = await loadList(requestId)
         if (!alive) return
         setList(data)
       } catch (e) {
         if (alive) setError(e instanceof Error ? e.message : String(e))
       } finally {
+        pending = false
         if (alive) setLoading(false)
       }
     })()
     return () => {
       alive = false
+      if (pending) void window.api.cancelPlaylistEntries(requestId)
     }
   }, [sourceUrl, loadList])
 
   const rowKey = (row: PlaylistEntryRow) => [row.pageUrl, row.id, row.playlistIndex ?? ''].join('|')
 
-  const orderedKeys = items.map(rowKey)
+  const orderedKeys = useMemo(() => items.map(rowKey), [items])
 
   const selectItem = (key: string, modifiers: { shiftKey?: boolean; metaKey?: boolean; ctrlKey?: boolean } = {}) => {
     const next = applySelectionClick(orderedKeys, selected, selectionAnchor, key, modifiers)
@@ -158,9 +163,13 @@ export function CollectionPickerDialog({ sourceUrl, settings, onClose, onQueued 
         className="flex h-[min(640px,calc(100dvh-32px))] w-[min(720px,calc(100vw-32px))] flex-col outline-none" onKeyDownCapture={handleDialogKeyDown}>
         <header className="flex shrink-0 items-start justify-between gap-3 border-b border-divider-subtle px-5 py-4">
           <div className="min-w-0"><p className="mb-1 text-xs text-muted-foreground">{platformLabel}</p><h2 id="collection-picker-title" className="line-clamp-2 text-base font-semibold">{headerTitle}</h2></div>
-          <button type="button" onClick={onClose} aria-label={t('collection.close')} className="v-button-ghost h-9 w-9 !p-0"><X className="h-4 w-4" aria-hidden /></button>
+          <button type="button" onClick={openInBrowser} aria-label={t('collection.openBrowser')} title={t('collection.openBrowser')} className="v-button-ghost ml-auto h-9 w-9 !p-0"><ExternalLink className="h-4 w-4" aria-hidden /></button>
+          <button type="button" disabled={busy} onClick={onClose} aria-label={t('collection.close')} className="v-button-ghost h-9 w-9 !p-0"><X className="h-4 w-4" aria-hidden /></button>
         </header>
-        <div className="max-h-[260px] shrink-0 overflow-y-auto border-b border-divider-subtle px-5"><DownloadOptionsEditor value={downloadOptions} onChange={setDownloadOptions} settings={settings} /></div>
+        <details className="v-disclosure max-h-[min(230px,23dvh)] shrink-0 overflow-y-auto border-y border-divider-subtle px-5" open={initiallyExpandedOptions}>
+          <summary>{t('plans.title')}</summary>
+          <DownloadOptionsEditor value={downloadOptions} onChange={setDownloadOptions} settings={settings} />
+        </details>
         <div className="flex min-h-0 flex-1 flex-col px-5 py-3">
           {loading ? <div role="status" className="flex min-h-0 flex-1 items-center justify-center gap-2 text-sm text-muted-foreground"><Loader2 className="h-5 w-5 animate-spin" aria-hidden />{t('collection.loading')}</div> : <>
             {error && <div role="alert" className="mb-3 shrink-0 text-xs text-error">{error}</div>}
@@ -170,9 +179,8 @@ export function CollectionPickerDialog({ sourceUrl, settings, onClose, onQueued 
                 {selected.size === items.length ? <CheckSquare className="h-4 w-4" aria-hidden /> : <Square className="h-4 w-4" aria-hidden />}{t(selected.size === items.length ? 'collection.deselectAll' : 'collection.selectAll')}
               </button>}
             </div>
-            {items.length === 0 ? <p className="flex min-h-0 flex-1 items-center justify-center py-6 text-sm text-muted-foreground">{t('collection.noVideos')}</p>
-              : <div className="min-h-0 flex-1 overflow-y-auto">
-                <AnimatedList items={items} getKey={rowKey}>
+            {items.length === 0 && error ? null : items.length === 0 ? <p className="flex min-h-0 flex-1 items-center justify-center py-6 text-sm text-muted-foreground">{t('collection.noVideos')}</p>
+              : <PickerList items={items} getKey={rowKey} label={headerTitle}>
                   {(row) => {
                     const key = rowKey(row)
                     const isOn = selected.has(key)
@@ -185,18 +193,16 @@ export function CollectionPickerDialog({ sourceUrl, settings, onClose, onQueued 
                       </button>
                     </div>
                   }}
-                </AnimatedList>
-              </div>}
+                </PickerList>}
           </>}
         </div>
         <footer className="shrink-0 border-t border-divider-subtle bg-surface px-5 py-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <p className="text-xs text-muted-foreground">{selected.size === 0 ? t('ui.selectPrompt') : t('ui.keyboardHint')}</p>
-            <div className="flex items-center gap-2"><button type="button" onClick={onClose} className="v-button-ghost">{t('common.cancel')}</button>
+            <div className="flex items-center gap-2"><button type="button" disabled={busy} onClick={onClose} className="v-button-ghost">{t('common.cancel')}</button>
               <button type="button" disabled={selected.size === 0 || busy || loading} onClick={() => void handleDownload()} className="v-button-primary"><Download className="h-4 w-4" aria-hidden />{t('ui.downloadCount', { count: selected.size })}</button>
             </div>
           </div>
-          <button type="button" onClick={openInBrowser} className="v-button-ghost mt-1 !min-h-8 !px-0 !py-1" title={sourceUrl}><ExternalLink className="h-3.5 w-3.5" aria-hidden />{t('collection.openBrowser')}</button>
         </footer>
       </DialogShell>
     </div>

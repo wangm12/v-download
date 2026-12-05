@@ -51,21 +51,21 @@ export const TRANSCODE_PRESETS: readonly TranscodePreset[] = [
     label: 'H.264 MP4',
     description: 'Broadly compatible H.264 video with AAC audio',
     extension: 'mp4',
-    args: ['-map', '0:v?', '-map', '0:a?', '-map', '0:s?', '-map_chapters', '0', '-c:s', 'mov_text', '-c:v', 'libx264', '-preset', 'medium', '-crf', '22', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart'],
+    args: ['-map', '0:V', '-map', '0:a?', '-map', '0:s?', '-map_chapters', '0', '-c:s', 'mov_text', '-c:v', 'libx264', '-preset', 'medium', '-crf', '22', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart'],
   },
   {
     id: 'h265',
     label: 'H.265 MP4',
     description: 'Smaller H.265 video with AAC audio',
     extension: 'mp4',
-    args: ['-c:v', 'libx265', '-preset', 'medium', '-crf', '26', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart'],
+    args: ['-map', '0:V:0', '-map', '0:a?', '-c:v', 'libx265', '-preset', 'medium', '-crf', '26', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart'],
   },
   {
     id: 'vp9',
     label: 'VP9 WebM',
     description: 'Open VP9 video with Opus audio',
     extension: 'webm',
-    args: ['-c:v', 'libvpx-vp9', '-crf', '32', '-b:v', '0', '-c:a', 'libopus', '-b:a', '160k'],
+    args: ['-map', '0:V:0', '-map', '0:a?', '-c:v', 'libvpx-vp9', '-crf', '32', '-b:v', '0', '-c:a', 'libopus', '-b:a', '160k'],
   },
 ]
 
@@ -82,7 +82,9 @@ export function buildTranscodeArgs(inputPath: string, outputPath: string, id: Tr
   return [
     '-hide_banner',
     '-loglevel',
-    'error',
+    'info',
+    '-nostats',
+    '-progress', 'pipe:1',
     '-y',
     '-i',
     inputPath,

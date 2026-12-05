@@ -13,6 +13,7 @@ files:
   - resources/**/*
   # Engine binaries are staged per target architecture by build-mac-release.mjs.
   - '!resources/engines/**/*'
+  - '!node_modules/better-sqlite3/{deps,src}/**/*'
 extraResources:
   - from: extension
     to: extension
@@ -31,6 +32,10 @@ asarUnpack:
   - node_modules/better-sqlite3/prebuilds/**/*.node
 afterPack: ./scripts/after-pack.mjs
 mac:
+  files:
+    # A positive platform match prevents electron-builder from implicitly adding **/*.
+    - package.json
+    - '!node_modules/better-sqlite3/prebuilds/!(darwin-${arch}).node'
   icon: resources/icon.icns
   category: public.app-category.utilities
   minimumSystemVersion: '12.0'
@@ -53,10 +58,16 @@ protocols:
       - vdownload
 # Shipping targets: macOS (`npm run build:mac*`), Linux (`npm run build:linux*`).
 win:
+  files:
+    - package.json
+    - '!node_modules/better-sqlite3/prebuilds/!(win32-${arch}).node'
   icon: resources/icon.png
   target:
     - nsis
 linux:
+  files:
+    - package.json
+    - '!node_modules/better-sqlite3/prebuilds/!(@(linux|linuxmusl)-${arch}).node'
   maintainer: V-Download Contributors <support@v-download.app>
   icon: resources/icon.png
   category: Utility

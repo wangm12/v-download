@@ -49,7 +49,7 @@ function jsonError(status: number, error: JobError): RemoteApiDispatch {
 }
 
 function viewFor(backend: RemoteJobBackend, record: JobRecord): JobView {
-  return buildJobView(record, { artifacts: backend.artifactsFor(record.id) })
+  return buildJobView(record, { artifacts: record.status === 'complete' ? backend.artifactsFor(record.id) : [] })
 }
 
 function parsePath(url: string): { pathname: string; segments: string[]; searchParams: URLSearchParams } {

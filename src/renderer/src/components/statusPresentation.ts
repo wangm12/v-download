@@ -1,4 +1,5 @@
-import type { DownloadStatus } from '../types'
+import type { TFunction } from 'i18next'
+import type { Download, DownloadStatus } from '../types'
 
 export type StatusTone = 'neutral' | 'accent' | 'success' | 'warning' | 'error'
 
@@ -56,4 +57,21 @@ export function getCollectionStatus(input: {
   if (input.remainingCount === 0) return { label: 'status.complete', tone: 'success' }
   if (input.hasActiveItems) return { label: 'status.inProgress', tone: 'accent' }
   return { label: 'status.queued', tone: 'neutral' }
+}
+
+export function indeterminatePhase(phase: string | null): phase is 'live' | 'live-uncontrolled' | 'indeterminate' {
+  return phase === 'live' || phase === 'live-uncontrolled' || phase === 'indeterminate'
+}
+
+export function requestedQualityLabel(download: Download, t: TFunction): string {
+  const { format, quality, selection } = download
+  const audio = selection?.target === 'audio' || ['audio', 'mp3', 'm4a', 'opus'].includes(format)
+  if (audio) {
+    const bitrate = selection?.audioBitrate || quality
+    if (bitrate === 'best') return t('plans.best')
+    return /^\d+$/.test(String(bitrate)) ? `${bitrate} kbps` : String(bitrate || '')
+  }
+  const limit = selection?.maxHeight ?? quality
+  if (limit === 'best') return t('status.bestAvailable')
+  return /^\d+$/.test(String(limit)) ? t('status.limit', { quality: limit }) : String(limit)
 }

@@ -7,7 +7,7 @@ export interface DownloadProgress {
   eta: string
   downloaded: string
   total: string
-  phase: 'video' | 'audio' | 'merging' | ''
+  phase: 'video' | 'audio' | 'merging' | 'live' | 'live-uncontrolled' | 'indeterminate' | ''
 }
 
 /** Subprocess-backed download handle (yt-dlp or ffmpeg). */
@@ -15,9 +15,12 @@ export interface DownloadProcess {
   process: ChildProcess
   onProgress: (cb: (progress: DownloadProgress) => void) => void
   cancel: () => void
+  /** Only available while recording a live source with a finalizable container. */
+  finishRecording?: () => boolean
   /** Completes only after cancellation escalation and its process group cleanup finish. */
   waitForCleanup?: () => Promise<boolean>
   getStderr: () => string
+  hasIncompleteVod?: () => boolean
   /** Full yt-dlp stdout + stderr (for post-close destination / id parsing). */
   getOutput?: () => string
   getDestinations: () => string[]

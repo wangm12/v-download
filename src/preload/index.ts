@@ -9,6 +9,21 @@ ipcRenderer.on('session-interrupted', (_event, payload: unknown) => {
   if (parsed) lastSessionInterrupted = parsed
 })
 
+// A cold-start deep link can arrive before the window's React view has mounted.
+function startupEvent<T>(channel: string): (callback: (value: T) => void) => () => void {
+  const listeners = new Set<(value: T) => void>()
+  const pending: T[] = []
+  ipcRenderer.on(channel, (_event, value: T) => {
+    if (!listeners.size) pending.push(value)
+    else for (const listener of listeners) listener(value)
+  })
+  return (listener) => {
+    listeners.add(listener)
+    for (const value of pending.splice(0)) listener(value)
+    return () => { listeners.delete(listener) }
+  }
+}
+
 const api = {
   beginMediaCapture: (id: string, pageUrl?: string) => ipcRenderer.invoke('begin-media-capture', id, pageUrl),
   cancelMediaCapture: (id: string) => ipcRenderer.invoke('cancel-media-capture', id),
@@ -46,7 +61,8 @@ const api = {
   }) => ipcRenderer.invoke('promote-info-resolve', options),
   markInfoResolveReady: (options: { id: string; title?: string; thumbnail?: string | null; duration?: number | null }) =>
     ipcRenderer.invoke('mark-info-resolve-ready', options),
-  listPlaylistEntries: (url: string) => ipcRenderer.invoke('list-playlist-entries', url),
+  listPlaylistEntries: (url: string, requestId: string) => ipcRenderer.invoke('list-playlist-entries', url, requestId),
+  cancelPlaylistEntries: (requestId: string) => ipcRenderer.invoke('cancel-playlist-entries', requestId),
   getEntryThumbnail: (pageUrl: string) => ipcRenderer.invoke('get-entry-thumbnail', pageUrl),
   openExternalUrl: (url: string) => ipcRenderer.invoke('open-external-url', url),
   fetchThumbnailDataUrl: (url: string, referer?: string) =>
@@ -61,15 +77,18 @@ const api = {
   deleteTasksWithFiles: (ids: string[]) => ipcRenderer.invoke('delete-tasks-with-files', ids),
   deleteTasks: (ids: string[]) => ipcRenderer.invoke('delete-tasks', ids),
   retryDownload: (id: string) => ipcRenderer.invoke('retry-download', id),
+  finishLiveRecording: (id: string) => ipcRenderer.invoke('finish-live-recording', id),
+  getTranscodeProgress: (id: string) => ipcRenderer.invoke('get-transcode-progress', id),
   transcodeDownload: (id: string, preset: string) => ipcRenderer.invoke('transcode-download', { id, preset }),
-  getDownloads: () => ipcRenderer.invoke('get-downloads'),
+  getFinishedResolutions: (ids: string[]) => ipcRenderer.invoke('get-finished-resolutions', ids),
+  getDownloads: (activeOnly?: boolean) => ipcRenderer.invoke('get-downloads', activeOnly),
   resumeAll: () => ipcRenderer.invoke('resume-all'),
   resumeSessionInterrupted: (ids: string[]) => ipcRenderer.invoke('resume-session-interrupted', ids),
   pauseAll: () => ipcRenderer.invoke('pause-all'),
   showMainWindow: () => ipcRenderer.invoke('show-main-window'),
   clearDownloads: (mode: string) => ipcRenderer.invoke('clear-downloads', mode),
-  openFileLocation: (path: string) => ipcRenderer.invoke('open-file-location', path),
-  openFile: (path: string) => ipcRenderer.invoke('open-file', path),
+  openFileLocation: (path: string, taskId?: string) => ipcRenderer.invoke('open-file-location', path, taskId),
+  openFile: (path: string, taskId?: string) => ipcRenderer.invoke('open-file', path, taskId),
   getSettings: () => ipcRenderer.invoke('get-settings'),
   updateSettings: (key: string, value: unknown) => ipcRenderer.invoke('update-settings', key, value),
   getRemoteMcpLogs: (limit?: number) => ipcRenderer.invoke('get-remote-mcp-logs', limit),
@@ -139,16 +158,8 @@ const api = {
     ipcRenderer.on('cookies-synced', sub)
     return () => ipcRenderer.removeListener('cookies-synced', sub)
   },
-  onYtdlUrl: (callback: (url: string) => void) => {
-    const sub = (_event: Electron.IpcRendererEvent, url: string) => callback(url)
-    ipcRenderer.on('ytdl-url', sub)
-    return () => ipcRenderer.removeListener('ytdl-url', sub)
-  },
-  onFocusDownload: (callback: (payload: { id: string }) => void) => {
-    const sub = (_event: Electron.IpcRendererEvent, payload: { id: string }) => callback(payload)
-    ipcRenderer.on('focus-download', sub)
-    return () => ipcRenderer.removeListener('focus-download', sub)
-  },
+  onYtdlUrl: startupEvent<string>('ytdl-url'),
+  onFocusDownload: startupEvent<{ id: string }>('focus-download'),
   onSessionInterrupted: (callback: (payload: { count: number; ids: string[] }) => void) => {
     let active = true
     const sub = (_event: Electron.IpcRendererEvent, payload: unknown) => {

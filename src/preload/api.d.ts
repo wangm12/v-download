@@ -79,7 +79,7 @@ export interface WindowApi {
   }) => Promise<{ data?: unknown; error?: string; outcome?: QueueAdmissionOutcome; notice?: QueueNotice }>
   getInfoResolveResults: () => Promise<{ data?: InfoResolveEvent[]; error?: string }>
   downloadAgain: (id: string) => Promise<{ data?: unknown; error?: string; outcome?: QueueAdmissionOutcome; notice?: QueueNotice }>
-  ensureInfoResolveReady: (id: string) => Promise<{ ok: boolean; error?: string }>
+  ensureInfoResolveReady: (id: string) => Promise<{ ok: boolean; data?: InfoResolveEvent; error?: string }>
   promoteInfoResolve: (options: DownloadSelectionRequest & {
     id: string
     url?: string
@@ -96,7 +96,8 @@ export interface WindowApi {
     proxyUrl?: string
   }) => Promise<{ data?: unknown; error?: string }>
   markInfoResolveReady: (options: { id: string; title?: string; thumbnail?: string | null; duration?: number | null }) => Promise<{ ok: boolean; error?: string }>
-  listPlaylistEntries: (url: string) => Promise<{ data?: unknown; error?: string }>
+  cancelPlaylistEntries: (requestId: string) => Promise<void>
+  listPlaylistEntries: (url: string, requestId: string) => Promise<{ data?: unknown; error?: string }>
   getEntryThumbnail: (pageUrl: string) => Promise<{ data?: string; error?: string }>
   openExternalUrl: (url: string) => Promise<{ ok?: boolean; error?: string }>
   fetchThumbnailDataUrl: (url: string, referer?: string) => Promise<{ data?: string; error?: string }>
@@ -110,14 +111,15 @@ export interface WindowApi {
   deleteTasks: (ids: string[]) => Promise<{ ok: boolean; removed: number }>
   retryDownload: (id: string) => Promise<{ retried: boolean }>
   transcodeDownload: (id: string, preset: TranscodePresetId) => Promise<{ data?: unknown; error?: string }>
-  getDownloads: () => Promise<{ data: unknown[] }>
+  getFinishedResolutions: (ids: string[]) => Promise<{ data: unknown[] }>
+  getDownloads: (activeOnly?: boolean) => Promise<{ data: unknown[] }>
   resumeAll: () => Promise<{ ok: boolean }>
   resumeSessionInterrupted: (ids: string[]) => Promise<{ ok: boolean; resumedIds?: string[]; error?: string }>
   pauseAll: () => Promise<{ ok: boolean }>
   showMainWindow: () => Promise<{ ok: boolean }>
   clearDownloads: (mode: string) => Promise<{ ok: boolean }>
-  openFileLocation: (path: string) => Promise<{ ok?: boolean; error?: string }>
-  openFile: (path: string) => Promise<{ ok?: boolean; error?: string }>
+  openFileLocation: (path: string, taskId?: string) => Promise<{ ok?: boolean; error?: string }>
+  openFile: (path: string, taskId?: string) => Promise<{ ok?: boolean; error?: string }>
   getSettings: () => Promise<{ data: unknown }>
   updateSettings: (key: string, value: unknown) => Promise<{ ok: boolean; error?: string }>
   getRemoteMcpLogs: (limit?: number) => Promise<{ data: Array<{
@@ -135,6 +137,8 @@ export interface WindowApi {
     options?: { acknowledgeTurboRisk?: boolean }
   ) => Promise<{ ok: boolean; error?: string }>
   onDownloadProgress: (callback: (data: Record<string, unknown>) => void) => () => void
+  finishLiveRecording: (id: string) => Promise<{ ok: boolean; error?: string }>
+  getTranscodeProgress: (id: string) => Promise<{ data: TranscodeProgressEvent | null }>
   onTranscodeProgress: (callback: (data: TranscodeProgressEvent) => void) => () => void
   onNewDownload: (callback: (data: Record<string, unknown>) => void) => () => void
   onQueueAdmission: (callback: (data: { data?: unknown; outcome?: QueueAdmissionOutcome; notice?: QueueNotice }) => void) => () => void

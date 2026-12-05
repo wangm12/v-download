@@ -1,5 +1,6 @@
 import { readDownloadSelection, selectionFormatSelector, type DownloadSelection } from '@v-download/shared'
 import { isAdaptiveMediaInput } from './mediaResolver'
+import { HlsSegmentIntegrity } from './hlsIntegrity'
 import type { RecoveryRoute } from './progressiveRecovery'
 import { ChildProcess, execFileSync } from 'child_process'
 import { existsSync, mkdirSync } from 'fs'
@@ -17,8 +18,8 @@ import { hintDirectMediaUrl } from './mediaIdentity'
 import { DEFAULT_FILENAME_TEMPLATE, renderYtdlpFilenameTemplate } from './outputTemplateModel'
 import { selectPreferredEnginePath } from './engineManagerModel'
 import { ensurePoTokenProvider } from './poTokenServer'
-import { isManagedChildShutdownRequested, spawnManagedProcess } from './managedChildProcesses'
-import { normalizeDownloadQuality, type DownloadQuality } from './downloadQuality'
+import { finishManagedRecording, isManagedChildShutdownRequested, spawnManagedProcess } from './managedChildProcesses'
+import { muxAudioLanguage, normalizeDownloadQuality, type DownloadQuality } from './downloadQuality'
 
 export type { DownloadProgress, DownloadProcess } from './downloadTypes'
 
@@ -31,6 +32,7 @@ const YTDLP_DOWNLOAD_LOG_MAX_CHARS = 512 * 1024
 const YTDLP_DESTINATION_MAX_COUNT = 10_000
 const YTDLP_OUTPUT_LINE_MAX_CHARS = 16 * 1024
 const FINAL_OUTPUT_MARKER = '__V_DOWNLOAD_FINAL_PATH__:'
+const LIVE_MARKER = '__V_DOWNLOAD_LIVE__:'
 
 function appendBoundedText(
   current: string,
@@ -810,7 +812,9 @@ function bitrateToSpeed(line: string): string {
   if (brK) {
     const kbits = parseFloat(brK[1])
     if (Number.isFinite(kbits) && kbits > 0) {
-      const bytesPerSec = (kbits * 1000) / 8
+      const rate = Number(line.match(/speed=\s*([\d.]+)x/i)?.[1])
+      if (!(rate > 0)) return ''
+      const bytesPerSec = (kbits * 1000 * rate) / 8
       if (bytesPerSec >= 1024 * 1024) return `${(bytesPerSec / (1024 * 1024)).toFixed(2)}MiB/s`
       if (bytesPerSec >= 1024) return `${(bytesPerSec / 1024).toFixed(1)}KiB/s`
     }
@@ -881,14 +885,13 @@ export function parseYtdlpProgressLine(
   if (finished) {
     const percent = parseFloat(finished[1]) || 0
     const total = finished[2]?.trim() ?? ''
-    const elapsed = finished[3]?.trim() ?? ''
     const rawSpeed = finished[4]?.trim() ?? ''
     const { speed } = normalizeSpeedEta(rawSpeed, '')
     return {
       progress: {
         percent,
         speed,
-        eta: elapsed,
+        eta: '',
         downloaded: '',
         total,
         phase
@@ -924,7 +927,7 @@ export function parseYtdlpProgressLine(
       const knownDuration = durationSec != null && durationSec > 1 ? durationSec : 0
       const percent = knownDuration
         ? Math.min(99, Math.max(0, (100 * sec) / knownDuration))
-        : 1
+        : 0
       let eta = ''
       const rateMatch = plain.match(/speed=\s*([\d.]+)x/i)
       if (knownDuration && rateMatch) {
@@ -939,7 +942,7 @@ export function parseYtdlpProgressLine(
           eta,
           downloaded: '',
           total: knownDuration ? `${formatClock(sec)} / ${formatClock(knownDuration)}` : `${formatClock(sec)} muxed`,
-          phase: phase || 'video'
+          phase: knownDuration ? phase || 'video' : 'indeterminate'
         },
         phase: phase || 'video'
       }
@@ -1009,7 +1012,7 @@ export function download(
 
   /** Direct CDN / sniffed URLs from the browser extension — not multi-format player pages. */
   const selection = options.selection ? readDownloadSelection(options.selection) : undefined
-  const isDirectMedia = Boolean(mediaType) || Boolean(selection && isMediaUrl(new URL(url).pathname))
+  const isDirectMedia = Boolean(mediaType) || MEDIA_URL_REGEX.test(new URL(url).pathname)
 
   let formatStr: string
   let mergeOutputMp4 = false
@@ -1051,6 +1054,7 @@ export function download(
     '--paths', `temp:${tempDir || getYtdlpTempDir()}`,
     '-o', outputFilenameTemplate,
     '--print', `after_move:${FINAL_OUTPUT_MARKER}%(filepath)s`,
+    '--print', `before_dl:${LIVE_MARKER}%(is_live)s\t%(protocol)s`,
     // --print options can make yt-dlp default to quiet mode. Keep the existing
     // destination/log lines and progress stream consumed by the UI parser.
     '--no-quiet',
@@ -1061,6 +1065,9 @@ export function download(
   ]
 
   if (options.httpRetries !== undefined) args.push('--retries', String(options.httpRetries))
+  // hlsnative skips exhausted fragments by default and can exit successfully with a hole in a VOD.
+  // yt-dlp routes live HLS to its FFmpeg downloader separately.
+  args.push('--abort-on-unavailable-fragments', '--fragment-retries', '3')
   args.push('--socket-timeout', String(options.socketTimeout ?? 30))
 
   addYtdlpCookieArgs(url, args, cookiesPath)
@@ -1093,6 +1100,9 @@ export function download(
   if (extDl) {
     args.push('--downloader', extDl)
   }
+  // Page extractors can resolve HLS too. Native VOD transfers enforce fragment
+  // integrity and retain a resume cursor. Live HLS still uses FFmpeg internally.
+  args.push('--downloader', 'm3u8:native')
 
   if (limitRate) {
     args.push('--limit-rate', limitRate)
@@ -1112,6 +1122,11 @@ export function download(
     args.push('--extract-audio', '--audio-format', 'mp3', '--audio-quality', '0')
   }
   if (selection?.output === 'mp4' && selection.postprocess === 'none') args.push('--remux-video', 'mp4')
+  // The non-exact selector filters the source audio by language. MP4 cannot encode
+  // a two-letter manifest tag directly and would otherwise turn it into "und".
+  const verifiedLanguage = selection && !selection.exact && (isAdaptiveMediaInput(mediaType, url) || !isDirectMedia)
+    ? muxAudioLanguage(selection.audioLanguage) : undefined
+  if (verifiedLanguage) args.push('--embed-metadata', '--postprocessor-args', `Metadata+ffmpeg_o:-metadata:s:a:0 language=${verifiedLanguage}`)
 
   if (referer) {
     args.push('--referer', referer)
@@ -1156,9 +1171,24 @@ export function download(
   const destinations: string[] = []
   const finalDestinations: string[] = []
   let incompleteOutputPathMetadata = false
+  let liveRecording = false
+  let canFinishLive = false
+  let hlsIntegrity = new HlsSegmentIntegrity()
+  let previousItemSkipped = false
+  let finishRequested = false
+  let lastPercent = 0
 
   const parseLine = (line: string) => {
     const plain = stripAnsi(line).replace(/\r$/, '')
+    if (plain.startsWith(LIVE_MARKER)) {
+      previousItemSkipped ||= !liveRecording && hlsIntegrity.hasSkippedSelectedSegment
+      hlsIntegrity = new HlsSegmentIntegrity()
+      const [liveFlag, protocol] = plain.slice(LIVE_MARKER.length).trim().toLowerCase().split('\t')
+      liveRecording = liveFlag === 'true'
+      canFinishLive = liveRecording && process.platform !== 'win32' && Boolean(protocol?.split('+').every((part) => /^m3u8(?:_native)?$/.test(part)))
+      return
+    }
+    hlsIntegrity.observe(plain)
     if (plain.trim().startsWith(FINAL_OUTPUT_MARKER)) {
       const finalPath = plain.trim().slice(FINAL_OUTPUT_MARKER.length).trim()
       if (finalPath) {
@@ -1179,9 +1209,11 @@ export function download(
     const result = parseYtdlpProgressLine(line, currentPhase, durationSec || undefined)
     if (result.phase) {
       currentPhase = result.phase
+      if (currentPhase === 'merging') onProgress({ percent: Math.min(99, lastPercent), phase: 'merging', speed: '', eta: '', downloaded: '', total: '' })
     }
     if (result.progress) {
-      onProgress(result.progress)
+      lastPercent = result.progress.percent
+      onProgress(liveRecording ? { ...result.progress, percent: 0, eta: '', phase: canFinishLive ? 'live' : 'live-uncontrolled' } : result.progress)
     }
   }
 
@@ -1294,6 +1326,12 @@ export function download(
   }
   const downloadProcess: DownloadProcess = {
     process: proc,
+    hasIncompleteVod: () => previousItemSkipped || (!liveRecording && hlsIntegrity.hasSkippedSelectedSegment),
+    finishRecording: () => {
+      if (!canFinishLive || finishRequested || termination) return false
+      finishRequested = finishManagedRecording(proc, 'yt-dlp')
+      return finishRequested
+    },
     onProgress: (cb: (progress: DownloadProgress) => void) => {
       onProgress = cb
     },

@@ -2,6 +2,11 @@ import { audioLanguageMatches, effectiveVideoHeight, sourceVideoMatches, type Do
 import { videoFacts, type ProbeStreamFacts } from './probeStreamFacts'
 export type DownloadQuality = number | 'best'
 
+/** ISO 639-2 tags used by MP4 for the languages in the download picker. */
+export function muxAudioLanguage(language?: string): string | undefined {
+  return language && ({ en: 'eng', zh: 'zho', ja: 'jpn' } as Record<string, string>)[language]
+}
+
 /** Keep "best" distinct from a numeric height limit across engine adapters. */
 export function normalizeDownloadQuality(value: string | number | undefined): DownloadQuality {
   if (value === 'best') return 'best'
@@ -36,7 +41,10 @@ export function selectAdaptiveVideoStreams(metadata: unknown, quality: DownloadQ
   const video = videos[0]
   if (!video) return { ok: false, error: `No video rendition satisfies the selected quality (${limit === 'best' ? 'best' : `${limit}p maximum`}).` }
   const programs = Array.isArray(record?.programs) ? record.programs : []
-  const associated = programs.map((p) => streamsFrom(p?.streams))
+  const associated = programs.map((p) => {
+    const memberIds = new Set(streamsFrom(p?.streams).map((stream) => stream.index))
+    return streams.filter((stream) => memberIds.has(stream.index))
+  })
     .find((group) => group.some((s) => s.index === video.index))
   const audioPool = associated?.some((s) => s.codec_type === 'audio') ? associated : streams
   const audio = matchingAudio(audioPool)

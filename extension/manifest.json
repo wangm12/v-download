@@ -97,7 +97,8 @@
       "matches": ["<all_urls>"],
       "js": ["wake-sync.js", "overlay-placement.js", "content-video-overlay.js"],
       "css": ["theme.css", "content-video-overlay.css"],
-      "run_at": "document_idle"
+      "run_at": "document_idle",
+      "all_frames": true
     }
   ],
   "web_accessible_resources": [

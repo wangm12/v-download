@@ -293,6 +293,7 @@ export function useUrlHandler(settings: SettingsData) {
     if (!raw || typeof raw !== 'object') return
     const result = raw as InfoResolveResult
     if (!result.id || typeof result.url !== 'string') return
+    if (pendingResolverIdRef.current === result.id || collectionResolverIdRef.current === result.id) return
     if (consumedProfileResultsRef.current.has(result.id)) return
     if (result.error) {
       setErrorMsg(result.error)
@@ -355,8 +356,17 @@ export function useUrlHandler(settings: SettingsData) {
   const selectReadyResolve = useCallback((id: string) => {
     if (dialogOpenRef.current) return
     if (openReadyResult(id)) return
-    void window.api?.ensureInfoResolveReady?.(id)
-  }, [openReadyResult])
+    void window.api.ensureInfoResolveReady(id).then((result) => {
+      if (!result.ok) { setErrorMsg(result.error || t('ui.loadFailed')); return }
+      if (result.data) {
+        readyResultsRef.current.set(id, result.data)
+        if (!openReadyResult(id) && !readyOrderRef.current.includes(id)) {
+          readyOrderRef.current.push(id)
+          refreshDialogQueueCount()
+        }
+      }
+    }).catch((error: unknown) => setErrorMsg(ipcErrorMessage(error, t('ui.loadFailed'))))
+  }, [openReadyResult, refreshDialogQueueCount, t])
 
   const applyAdmitResponse = useCallback((response: AdmitResponse | undefined) => {
     if (response?.error) {
@@ -385,7 +395,7 @@ export function useUrlHandler(settings: SettingsData) {
   }, [selectReadyResolve])
 
   useEffect(() => {
-    if (!window.api?.onQueueAdmission) return
+    if (!window.api?.onQueueAdmission || window.location.hash === '#/compact') return
     return window.api.onQueueAdmission((payload) => applyAdmitResponse(payload))
   }, [applyAdmitResponse])
 
@@ -470,7 +480,7 @@ export function useUrlHandler(settings: SettingsData) {
       format: rule?.format === 'audio' ? 'mp3' : 'video',
       quality: meta?.quality || rule?.quality || settings.defaultVideoQuality,
       metadata: {
-        resolveAutoStart: meta?.autoStart === true,
+        resolveAutoStart: meta?.autoStart ?? !settings.showFormatDialog,
         ...(meta?.type ? { mediaType: meta.type } : {}),
         ...(meta?.skipAdoptExisting ? { skipAdoptExisting: true } : {})
       },
@@ -482,7 +492,7 @@ export function useUrlHandler(settings: SettingsData) {
     } catch (error) {
       setErrorMsg(ipcErrorMessage(error, 'Could not add this URL to the download queue'))
     }
-  }, [applyAdmitResponse, settings.defaultVideoQuality, siteDefaults, t])
+  }, [applyAdmitResponse, settings.defaultVideoQuality, settings.showFormatDialog, siteDefaults, t])
 
   const downloadAgain = useCallback(async (download: Pick<Download, 'id'>) => {
     if (!window.api?.downloadAgain) return
@@ -505,6 +515,15 @@ export function useUrlHandler(settings: SettingsData) {
     }
     setQueueNotice(null)
   }, [])
+
+  const completeCollection = useCallback((notice?: QueueNotice | null, focusId?: string) => {
+    applyBulkNotice(notice, focusId)
+    const id = collectionResolverIdRef.current
+    if (!id || id.startsWith('__queued_picker_:')) return
+    void window.api.deleteTasks([id]).catch((error: unknown) => {
+      setErrorMsg(ipcErrorMessage(error, 'Could not remove the resolved collection from the queue'))
+    })
+  }, [applyBulkNotice])
 
   const clearQueueNotice = useCallback(() => setQueueNotice(null), [])
 
@@ -572,6 +591,7 @@ export function useUrlHandler(settings: SettingsData) {
     handleExternalUrl,
     downloadAgain,
     applyBulkNotice,
+    completeCollection,
     clearQueueNotice,
     clearPending,
     clearQueue,

@@ -231,7 +231,7 @@ function invokeTool(backend: McpJobBackend, name: string, rawArgs: unknown): { p
     if (!parsed.ok) return { payload: { error: parsed.error }, isError: true, errorCode: parsed.error.code }
     const record = backend.getJob(parsed.id)
     if (!record) return { payload: { error: { code: 'not_found', message: 'Job not found' } }, isError: true, errorCode: 'not_found' }
-    return { payload: buildJobView(record, { artifacts: backend.artifactsFor(record.id) }), isError: false }
+    return { payload: buildJobView(record, { artifacts: record.status === 'complete' ? backend.artifactsFor(record.id) : [] }), isError: false }
   }
 
   if (tool === 'get_job_files') {

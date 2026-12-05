@@ -1,6 +1,7 @@
 import { existsSync, lstatSync } from 'node:fs'
 import { basename, dirname, join, resolve, sep } from 'node:path'
 import { classifyFailureMessage, type JobError, type JobRecord } from './apiJobsModel'
+import type { PlaylistEntryRow } from './playlistList'
 
 export const REMOTE_JOB_DIR_NAME = 'remote-jobs'
 
@@ -17,6 +18,8 @@ export interface StoredRemoteJob {
   attempts: Record<string, number>
   lastTaskStatus: Record<string, string>
   includeNote?: boolean
+  /** Persist the playlist before inserting its tasks, so restart keeps the same entries. */
+  fanout?: 'listing' | 'admitted' | { items: PlaylistEntryRow[]; playlistTitle: string }
 }
 
 export interface JobTaskSnapshot {
@@ -103,6 +106,11 @@ export function collectOwnedPaths(options: {
 }
 
 export function deriveJobRecord(job: StoredRemoteJob, records: JobTaskSnapshot[]): JobRecord {
+  const available = new Set(records.map((row) => row.id))
+  records = [...records, ...job.downloadTaskIds.filter((id) => !available.has(id)).map((id) => {
+    const status = missingTaskStatus(job.lastTaskStatus[id])
+    return { id, status, progress: status === 'complete' ? 100 : 0 }
+  })]
   let status = job.cancelled ? 'cancelled' : 'queued'
   let progress = 0
   let title = job.title
@@ -133,6 +141,9 @@ export function deriveJobRecord(job: StoredRemoteJob, records: JobTaskSnapshot[]
       }
     } else if (statuses.some((s) => s === 'cancelled') && statuses.every((s) => s === 'cancelled' || s === 'complete' || s === 'error')) {
       status = 'cancelled'
+    } else if (job.fanout && job.fanout !== 'admitted') {
+      status = statuses.includes('downloading') ? 'downloading' : 'queued'
+      progress = 0
     } else if (statuses.every((s) => s === 'complete')) {
       status = 'complete'
       progress = 100
@@ -152,4 +163,8 @@ export function deriveJobRecord(job: StoredRemoteJob, records: JobTaskSnapshot[]
     error,
     updatedAt: job.updatedAt,
   }
+}
+
+export function missingTaskStatus(previous?: string): 'complete' | 'error' | 'cancelled' {
+  return previous === 'complete' || previous === 'error' ? previous : 'cancelled'
 }

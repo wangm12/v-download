@@ -31,7 +31,6 @@ const TRAILER = /(^|[./_-])(teaser|trailer)([0-9a-z._-]|$)/i
 const MASTER_STEM = /^(master|index|playlist)$/i
 const MEDIA_EXT = /\.(?:m3u8|mpd|mp4|webm|flv|mkv|mp3|m4a|aac|ogg|wav|flac)$/i
 const TRACKING = /^(utm_|fbclid$|gclid$|dclid$|msclkid$|mc_cid$|mc_eid$|_ga$|beacon$|pixel$|tracking$|analytics$)/i
-const EPHEMERAL = /^(token|auth|authorization|signature|sig|expires|expire|expiry|exp|hdnts|policy|key-pair-id|t|s|st|e|key|hash|ts|timestamp|uid|session|sid|jwt|access_token|id_token)$/i
 const AD_PATH = /(^|[./_-])(ads?|advert|advertising|vast|preroll|midroll|postroll|ima|sponsor)([./_-]|$)/i
 const AD_HOST = /(^|\.)(doubleclick\.|googleadservices\.|googlesyndication\.|adservice\.|adsrvr\.|adnxs\.|exoclick\.|exdynsrv\.|trafficjunky\.|tsyndicate\.|juicyads\.|popads\.|adsterra\.|pubmatic\.|openx\.|criteo\.)/i
 const PAGE_PATH_SKIP = new Set(['videos', 'video', 'watch', 'v', 'embed', 'player', 'hls', 'mp4', 'media'])
@@ -88,7 +87,7 @@ export function stableMediaUrl(raw: string): string {
     parsed.hash = ''
     const kept: Array<[string, string]> = []
     for (const [key, value] of parsed.searchParams) {
-      if (TRACKING.test(key) || EPHEMERAL.test(key)) continue
+      if (TRACKING.test(key)) continue
       kept.push([key, value])
     }
     kept.sort(([left], [right]) => left.localeCompare(right))

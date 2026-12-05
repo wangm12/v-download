@@ -1,3 +1,4 @@
+import { FinishRecordingButton } from './FinishRecordingButton'
 import { useCallback, useEffect, useState } from 'react'
 import { ClipboardPaste } from 'lucide-react'
 import { useDownloads } from '@/hooks/useDownloads'
@@ -18,16 +19,18 @@ import {
   compactProgressLine,
   oneShotClipboardFill
 } from './compactViewPresentation'
+import { indeterminatePhase } from './statusPresentation'
 import { useTranslation } from 'react-i18next'
 import type { TaskDownloadOverrides } from './taskOverridesPresentation'
 
 export function CompactView() {
   const { t } = useTranslation()
   useThemePreference()
-  const { downloads } = useDownloads()
+  const { downloads } = useDownloads(true)
   const { settings } = useSettings()
   const {
     errorMsg,
+    queueNotice,
     showFormatDialog,
     showDouyinProfilePicker,
     douyinProfileUrl,
@@ -41,6 +44,7 @@ export function CompactView() {
     handleUrl,
     handlePaste,
     applyBulkNotice,
+    completeCollection,
     clearPending,
     clearQueue,
     setShowFormatDialog,
@@ -270,7 +274,8 @@ export function CompactView() {
           >
             <ClipboardPaste className="h-4 w-4" aria-hidden />{t(urlField.trim() ? 'ui.continue' : 'ui.pasteLink')}
           </button>
-          {errorMsg ? <p className="mt-2 text-[11px] text-error">{errorMsg}</p> : null}
+          {errorMsg ? <p role="alert" className="mt-2 text-[11px] text-error">{errorMsg}</p>
+            : queueNotice && <p role="status" className="mt-2 text-xs text-muted-foreground">{queueNotice.message}</p>}
         </div>
 
         <section className="flex min-h-0 flex-1 flex-col gap-2">
@@ -282,10 +287,12 @@ export function CompactView() {
               active.map((item) => (
                 <div key={item.id} className="rounded-button bg-surface px-3 py-2">
                   <p className="truncate text-[13px] font-medium">{item.title}</p>
-                  <p className="mt-0.5 text-[11px] text-muted-foreground">{compactProgressLine(item)}</p>
-                  <div className="mt-2 h-1 overflow-hidden rounded-full bg-control">
+                  {item.phase === 'live' && <FinishRecordingButton id={item.id} />}
+                  {(item.phase === 'live' || item.phase === 'live-uncontrolled') && <p className="text-xs text-muted-foreground">{t('status.livePause')} {item.phase === 'live-uncontrolled' && t('status.liveUncontrolled')}</p>}
+                  <p className="mt-0.5 text-[11px] text-muted-foreground">{item.status !== 'downloading' ? t(`status.${item.status}`) : indeterminatePhase(item.phase) ? [t(`status.${item.phase}`), item.totalSize, item.speed].filter(Boolean).join(' · ') : compactProgressLine(item)}</p>
+                  {item.status === 'downloading' && !indeterminatePhase(item.phase) && <div className="mt-2 h-1 overflow-hidden rounded-full bg-control">
                     <div className="h-full bg-progress" style={{ width: `${Math.max(0, Math.min(100, item.progress))}%` }} />
-                  </div>
+                  </div>}
                 </div>
               ))
             )}
@@ -295,7 +302,7 @@ export function CompactView() {
         <div className="grid shrink-0 grid-cols-2 gap-2" style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}>
           <button
             type="button"
-            disabled={active.length === 0}
+            disabled={!active.some((item) => item.status === 'queued' || item.status === 'downloading')}
             onClick={() => void window.api?.pauseAll()}
             className="v-button-secondary"
           >
@@ -324,7 +331,7 @@ export function CompactView() {
           sourceUrl={collectionPickerUrl}
           settings={settings}
           onClose={closeCollectionPicker}
-          onQueued={({ notice, ids }) => applyBulkNotice(notice, ids?.[0])}
+          onQueued={({ notice, ids }) => completeCollection(notice, ids?.[0])}
         />
       ) : null}
       {showFormatDialog && pendingVideoInfo ? (

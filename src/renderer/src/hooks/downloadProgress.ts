@@ -23,6 +23,10 @@ export function progressPatchFromIpc(data: Record<string, unknown>): Partial<Dow
   if ('phase' in data) patch.phase = (data.phase as string) || null
   const filePath = 'filePath' in data ? data.filePath : data.file_path
   if (filePath === null || typeof filePath === 'string') patch.file_path = filePath
+  if (typeof data.fileSize === 'number' || data.fileSize === null) patch.file_size = data.fileSize
+  if (typeof data.width === 'number') patch.width = data.width
+  if (typeof data.height === 'number') patch.height = data.height
+  if (typeof data.transcodePath === 'string' || data.transcodePath === null) patch.transcodePath = data.transcodePath
   if (typeof data.title === 'string' && data.title.trim()) patch.title = data.title
   if (data.thumbnail === null || typeof data.thumbnail === 'string') patch.thumbnail = data.thumbnail
   if (data.duration === null || typeof data.duration === 'number') patch.duration = data.duration

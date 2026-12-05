@@ -1,3 +1,4 @@
+import { FinishRecordingButton } from './FinishRecordingButton'
 import { memo } from 'react'
 import { X, FolderOpen, Trash2, Play, RotateCcw, Pause, Loader2, Download as DownloadAgainIcon } from 'lucide-react'
 import type { Download } from '@/types'
@@ -9,7 +10,7 @@ import { ThumbnailImage } from './ThumbnailImage'
 import { StatusPill } from './ui'
 import { ActionMenu } from './ui/ActionMenu'
 import { revealFolderLabel } from './downloadInspectorPresentation'
-import { getStatusTone } from './statusPresentation'
+import { getStatusTone, indeterminatePhase, requestedQualityLabel } from './statusPresentation'
 import { useTranslation } from 'react-i18next'
 import type { SelectionModifiers } from '@/utils/selection'
 
@@ -25,10 +26,11 @@ interface DownloadItemProps {
 export const DownloadItem = memo(function DownloadItem({ download, selected = false, onSelect, onSelectReadyResolve }: DownloadItemProps) {
   const { t } = useTranslation()
   const actions = useDownloadActions()
-  const { id, title, format, quality, status, progress, speed, eta, phase, thumbnail, duration, channel, error, url } = download
+  const { id, title, format, status, progress, speed, eta, phase, thumbnail, duration, channel, error, url } = download
 
   const formatLabel = format === 'video' ? t('format.video') : format === 'audio' ? t('format.audio') : format
-  const metadataParts = [channel, formatLabel, quality, duration ? formatDuration(duration) : ''].filter(Boolean)
+  const qualityLabel = requestedQualityLabel(download, t)
+  const metadataParts = [channel, formatLabel, qualityLabel, duration ? formatDuration(duration) : ''].filter(Boolean)
   const metadata = metadataParts.join(' · ')
   const isResolverPlaceholder = /^resolving(?:…|\.\.\.)?$/i.test(title.trim())
   let sourceLabel = t('inspector.sourcePage')
@@ -49,6 +51,7 @@ export const DownloadItem = memo(function DownloadItem({ download, selected = fa
     switch (status) {
       case 'downloading': {
         const phaseLabel =
+          indeterminatePhase(phase) ? t(`status.${phase}`) :
           phase === 'retrying' ? t('status.retrying') :
           phase === 'audio' ? t('status.audio') :
           phase === 'merging' ? t('status.merging') :
@@ -56,7 +59,7 @@ export const DownloadItem = memo(function DownloadItem({ download, selected = fa
           phase === 'video' ? t('status.video') : ''
         const leftParts: string[] = []
         if (phaseLabel) leftParts.push(phaseLabel)
-        if (phase !== 'retrying') leftParts.push(progress < 1 ? t('queue.starting') : `${Math.round(progress)}%`)
+        if (phase !== 'retrying' && !indeterminatePhase(phase)) leftParts.push(progress < 1 ? t('queue.starting') : `${Math.round(progress)}%`)
         if (download.totalSize) leftParts.push(download.totalSize)
         if (speed) leftParts.push(speed)
 
@@ -65,7 +68,7 @@ export const DownloadItem = memo(function DownloadItem({ download, selected = fa
 
         return (
           <div className="flex flex-col gap-1 w-full min-w-0 self-stretch">
-            <div className="h-1 w-full rounded-full bg-control overflow-hidden">
+            {!indeterminatePhase(phase) && <div className="h-1 w-full rounded-full bg-control overflow-hidden">
               <div
                 className={cn(
                   'h-full rounded-full transition-all duration-300',
@@ -73,7 +76,7 @@ export const DownloadItem = memo(function DownloadItem({ download, selected = fa
                 )}
                 style={{ width: `${isMerging ? 100 : progress}%` }}
               />
-            </div>
+            </div>}
             <div className="flex items-center text-xs text-muted-foreground">
               <span className="tabular-nums">{leftParts.join(' · ')}</span>
               {showEta && <span className="ml-auto tabular-nums">{t('queue.eta', { eta })}</span>}
@@ -104,7 +107,7 @@ export const DownloadItem = memo(function DownloadItem({ download, selected = fa
         return (
           <span title={error || t('status.error')} className="max-w-full min-w-0">
             <StatusPill tone={getStatusTone('error')} className="max-w-full min-w-0">
-              <span className="truncate">{t('status.error')}</span>
+              <span className="truncate">{t(download.error_code === 'STORAGE_UNAVAILABLE' ? 'status.storageError' : 'status.error')}</span>
             </StatusPill>
           </span>
         )
@@ -160,9 +163,10 @@ export const DownloadItem = memo(function DownloadItem({ download, selected = fa
       </div>
 
       <div className="flex-shrink-0 flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+        {status === 'downloading' && phase === 'live' && <FinishRecordingButton id={id} compact />}
         {status === 'downloading' && (
           <>
-            <ActionButton icon={Pause} title={t('queue.pause')} onClick={() => actions.pause(id)} />
+            <ActionButton icon={Pause} title={t(phase === 'live' || phase === 'live-uncontrolled' ? 'status.livePause' : 'queue.pause')} onClick={() => actions.pause(id)} />
           </>
         )}
         {status === 'paused' && (

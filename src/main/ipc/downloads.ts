@@ -1,5 +1,5 @@
 import type { DownloadSelectionRequest, StartDownloadOptions } from '@v-download/shared'
-import { ipcMain } from 'electron'
+import { BrowserWindow, ipcMain } from 'electron'
 import * as downloadManager from '../downloadManager'
 import * as ytdlp from '../ytdlp'
 import * as infoResolutionManager from '../infoResolutionManager'
@@ -23,6 +23,7 @@ import { mediaSourceReferer } from '@v-download/shared'
 import type { MediaSourceContext } from '@v-download/shared'
 
 const profileListAbortControllers = new Map<string, AbortController>()
+const playlistControllers = new Map<number, { requestId: string; controller: AbortController }>()
 const mediaInspectionControllers = new Map<string, AbortController>()
 const entryThumbInFlight = new Map<string, Promise<string | null>>()
 const entryThumbQueue: Array<() => void> = []
@@ -112,7 +113,7 @@ export function registerDownloadHandlers(): void {
     } catch (error) { return { error: error instanceof Error ? error.message : 'Media inspection failed' } }
     finally { if (mediaInspectionControllers.get(key) === ac) mediaInspectionControllers.delete(key); event.sender.removeListener('destroyed', abort) }
   })
-  ipcMain.handle('start-info-resolve', async (_event, options: DownloadSelectionRequest & {
+  ipcMain.handle('start-info-resolve', async (event, options: DownloadSelectionRequest & {
     url: string
     title?: string
     format?: string
@@ -141,16 +142,16 @@ export function registerDownloadHandlers(): void {
       })
       let task = admitted.task
       if (admitted.outcome === 'created') {
-        infoResolutionManager.enqueueInfoResolve(task.id)
+        infoResolutionManager.enqueueInfoResolve(task.id, BrowserWindow.fromWebContents(event.sender)?.id)
       } else if (
         admitted.outcome === 'focused'
         && task.status === 'ready'
-        && !infoResolutionManager.hasReadyResult(task.id)
+        && !infoResolutionManager.readyInfoResolveResult(task.id)
       ) {
         const resolving = downloadManager.markInfoResolveResolving(task.id)
         if (resolving) {
           task = resolving
-          infoResolutionManager.enqueueInfoResolve(task.id)
+          infoResolutionManager.enqueueInfoResolve(task.id, BrowserWindow.fromWebContents(event.sender)?.id)
           return {
             data: task,
             outcome: admitted.outcome,
@@ -164,15 +165,15 @@ export function registerDownloadHandlers(): void {
     }
   })
 
-  ipcMain.handle('get-info-resolve-results', async () => ({ data: infoResolutionManager.getPendingInfoResolveResults() }))
+  ipcMain.handle('get-info-resolve-results', async (event) => ({ data: infoResolutionManager.getPendingInfoResolveResults(BrowserWindow.fromWebContents(event.sender)?.id) }))
 
-  ipcMain.handle('download-again', async (_event, id: string) => {
+  ipcMain.handle('download-again', async (event, id: string) => {
     try {
       if (typeof id !== 'string' || !id.trim()) return { error: 'Invalid download id' }
       const result = downloadManager.downloadAgainFromId(id.trim())
       if ('error' in result) return { error: result.error }
       if (result.outcome === 'created' && downloadManager.isInfoResolveTask(result.task.id)) {
-        infoResolutionManager.enqueueInfoResolve(result.task.id)
+        infoResolutionManager.enqueueInfoResolve(result.task.id, BrowserWindow.fromWebContents(event.sender)?.id)
       }
       return { data: result.task, outcome: result.outcome, notice: result.notice }
     } catch (err) {
@@ -180,9 +181,11 @@ export function registerDownloadHandlers(): void {
     }
   })
 
-  ipcMain.handle('ensure-info-resolve-ready', async (_event, id: string) => {
+  ipcMain.handle('ensure-info-resolve-ready', async (event, id: string) => {
     if (typeof id !== 'string' || !id.trim()) return { ok: false, error: 'Invalid resolver task' }
-    const ok = infoResolutionManager.ensureInfoResolveReady(id.trim())
+    const cached = infoResolutionManager.readyInfoResolveResult(id.trim())
+    if (cached) return { ok: true, data: cached }
+    const ok = infoResolutionManager.ensureInfoResolveReady(id.trim(), BrowserWindow.fromWebContents(event.sender)?.id)
     return ok ? { ok: true } : { ok: false, error: 'Resolver task is no longer available' }
   })
 
@@ -250,17 +253,31 @@ export function registerDownloadHandlers(): void {
     }
   })
 
-  ipcMain.handle('list-playlist-entries', async (_event, url: string) => {
+  ipcMain.handle('cancel-playlist-entries', (event, requestId: string) => {
+    const request = playlistControllers.get(event.sender.id)
+    if (request?.requestId === requestId) request.controller.abort()
+  })
+  ipcMain.handle('list-playlist-entries', async (event, url: string, requestId: string) => {
+    if (typeof url !== 'string' || !ytdlp.isValidDownloadUrl(url) || typeof requestId !== 'string' || !requestId) {
+      return { error: 'Invalid playlist request' }
+    }
+    const sender = event.sender
+    const senderId = sender.id
+    playlistControllers.get(senderId)?.controller.abort()
+    const controller = new AbortController()
+    const abort = () => controller.abort()
+    playlistControllers.set(senderId, { requestId, controller })
+    sender.once('destroyed', abort)
     try {
-      if (typeof url !== 'string' || !ytdlp.isValidDownloadUrl(url)) {
-        return { error: 'Invalid URL' }
-      }
-      const cookiesPath = settings.getCookiesPath()
-      const ytdlpPath = settings.get('ytdlpPath')
-      const data = await listPlaylistEntries(url, cookiesPath || undefined, ytdlpPath)
+      const data = await listPlaylistEntries(url, settings.getCookiesPath() || undefined, settings.get('ytdlpPath'), {
+        signal: controller.signal, deferThumbnails: true
+      })
       return { data }
     } catch (err) {
       return { error: err instanceof Error ? err.message : String(err) }
+    } finally {
+      sender.removeListener('destroyed', abort)
+      if (playlistControllers.get(senderId)?.controller === controller) playlistControllers.delete(senderId)
     }
   })
 
@@ -514,6 +531,9 @@ export function registerDownloadHandlers(): void {
     return { retried }
   })
 
+  ipcMain.handle('finish-live-recording', (_event, id: string) => ({ ok: downloadManager.finishLiveRecording(id) }))
+  ipcMain.handle('get-transcode-progress', (_event, id: string) => ({ data: downloadManager.getTranscodeProgress(id) ?? null }))
+
   ipcMain.handle('transcode-download', async (_event, payload: { id: string; preset: string }) => {
     try {
       const id = String(payload?.id ?? '').trim()
@@ -551,8 +571,13 @@ export function registerDownloadHandlers(): void {
     return { ok: true, ...result }
   })
 
-  ipcMain.handle('get-downloads', async () => {
-    const tasks = downloadManager.getAll()
+  ipcMain.handle('get-finished-resolutions', (_event, ids: unknown) => {
+    if (!Array.isArray(ids) || !ids.every((id) => typeof id === 'string')) throw new Error('Invalid resolver IDs')
+    return { data: downloadManager.getFinishedResolutions(ids) }
+  })
+
+  ipcMain.handle('get-downloads', async (_event, activeOnly?: boolean) => {
+    const tasks = activeOnly === true ? downloadManager.getByStatus('downloading', 'queued', 'resolving').reverse() : downloadManager.getAll()
     return { data: tasks }
   })
 
@@ -576,7 +601,7 @@ export function registerDownloadHandlers(): void {
     if (mode === 'all') {
       downloadManager.clearAll()
     } else {
-      downloadManager.clearCompleted()
+      await downloadManager.clearCompleted()
     }
     return { ok: true }
   })

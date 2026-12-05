@@ -2,6 +2,8 @@ import { allDownloadPlans, defaultDownloadSelection, readDownloadSelection, read
 import { isAbsolute, resolve } from 'path'
 import * as settings from './settings'
 import { validateOutputTemplate } from './outputTemplateModel'
+import { isAdaptiveMediaInput } from './mediaResolver'
+import { normalizeDownloadQuality } from './downloadQuality'
 import { selectionKey, type DownloadRequestSnapshot } from './downloadRequestSnapshot'
 export { readDownloadRequestSnapshot, selectionKey, admissionIdentity, type DownloadRequestSnapshot } from './downloadRequestSnapshot'
 
@@ -17,10 +19,10 @@ export function prepareDownloadRequest<T extends Request>(options: T, inherited?
   const plan = planId ? allDownloadPlans(library).find((p) => p.id === planId) : undefined
   if (planId && !plan) throw new Error('The selected download plan no longer exists. Choose another plan.')
   if (options.planRevision !== undefined && (!plan || options.planRevision !== plan.revision)) throw new Error('The download plan changed. Refresh and select it again.')
-  // Freeze implicit captured-HLS intent so defaults and legacy task reuse cannot impose a height cap.
+  const adaptiveQuality = options.quality ?? (options.mediaType === 'hls' ? 'best' : settings.get('defaultVideoQuality'))
   const raw = options.selection ?? plan?.selection ?? inherited?.selection ?? (
-    options.mediaType === 'hls' && options.format === 'video' && options.quality === undefined
-      ? { ...defaultDownloadSelection('best'), output: 'mp4' as const }
+    options.format === 'video' && isAdaptiveMediaInput(options.mediaType, options.url)
+      ? { ...defaultDownloadSelection(normalizeDownloadQuality(adaptiveQuality)), output: 'mp4' as const }
       : undefined
   )
   const metadata = { ...(options.metadata ?? {}) }

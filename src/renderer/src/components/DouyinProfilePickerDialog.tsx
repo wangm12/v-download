@@ -7,7 +7,7 @@ import type { DouyinProfileListResult, DouyinProfilePostRow, SettingsData } from
 import { cn } from '@/lib/cn'
 import { applyProfilePickerClick, mergeProfilePosts, selectedProfileCount } from './douyinProfilePickerState'
 import { clearSelection, isEditableTarget, isSelectAllShortcut, selectAllInOrder } from '@/utils/selection'
-import { AnimatedList } from './reactbits/AnimatedList'
+import { PickerList } from './PickerList'
 import { useTranslation } from 'react-i18next'
 import { DialogShell } from './ui'
 import { useDialogFocus } from '@/hooks/useDialogFocus'
@@ -16,10 +16,6 @@ import { ThumbnailImage } from './ThumbnailImage'
 
 const MAX_LOAD_ALL_PAGES = 50
 const MAX_LOAD_ALL_ITEMS = 2000
-const PROFILE_ROW_HEIGHT = 80
-const PROFILE_WINDOW_THRESHOLD = 60
-const PROFILE_WINDOW_OVERSCAN = 8
-
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms))
 }
@@ -33,6 +29,7 @@ export interface DouyinProfilePickerDialogProps {
 
 export function DouyinProfilePickerDialog({ profileUrl, settings, onClose, onQueued }: DouyinProfilePickerDialogProps) {
   const { t } = useTranslation()
+  const [initiallyExpandedOptions] = useState(() => window.matchMedia('(min-width: 640px) and (min-height: 640px)').matches)
   const [downloadOptions, setDownloadOptions] = useState(() => initialDownloadDraft(settings))
   const [items, setItems] = useState<DouyinProfilePostRow[]>([])
   const [nextCursor, setNextCursor] = useState<string | null>(null)
@@ -51,10 +48,6 @@ export function DouyinProfilePickerDialog({ profileUrl, settings, onClose, onQue
   const loadAbortRef = useRef<{ key: string; abort: () => void } | null>(null)
   const cancelRequestedRef = useRef(false)
   const mountedRef = useRef(true)
-  const listScrollRef = useRef<HTMLDivElement | null>(null)
-  const scrollFrameRef = useRef<number | null>(null)
-  const [scrollTop, setScrollTop] = useState(0)
-  const [viewportHeight, setViewportHeight] = useState(360)
   const safeClose = useCallback(() => {
     if (!queueBusy) onClose()
   }, [queueBusy, onClose])
@@ -66,33 +59,7 @@ export function DouyinProfilePickerDialog({ profileUrl, settings, onClose, onQue
       mountedRef.current = false
       cancelRequestedRef.current = true
       loadAbortRef.current?.abort()
-      if (scrollFrameRef.current !== null) {
-        cancelAnimationFrame(scrollFrameRef.current)
-        scrollFrameRef.current = null
-      }
     }
-  }, [])
-
-  useEffect(() => {
-    const node = listScrollRef.current
-    if (!node || items.length <= PROFILE_WINDOW_THRESHOLD) return
-    const observer = new ResizeObserver(([entry]) => {
-      if (entry && entry.contentRect.height > 0) {
-        setViewportHeight(Math.max(1, Math.ceil(entry.contentRect.height)))
-      }
-    })
-    observer.observe(node)
-    if (node.clientHeight > 0) setViewportHeight(Math.max(1, node.clientHeight))
-    return () => observer.disconnect()
-  }, [items.length])
-
-  const handleListScroll = useCallback(() => {
-    const node = listScrollRef.current
-    if (!node || scrollFrameRef.current !== null) return
-    scrollFrameRef.current = requestAnimationFrame(() => {
-      scrollFrameRef.current = null
-      if (mountedRef.current) setScrollTop(node.scrollTop)
-    })
   }, [])
 
   const profileLabel = useMemo(() => {
@@ -423,13 +390,6 @@ export function DouyinProfilePickerDialog({ profileUrl, settings, onClose, onQue
     )
   }
 
-  const windowedFirst = items.length > PROFILE_WINDOW_THRESHOLD
-    ? Math.max(0, Math.floor(scrollTop / PROFILE_ROW_HEIGHT) - PROFILE_WINDOW_OVERSCAN)
-    : 0
-  const windowedLast = items.length > PROFILE_WINDOW_THRESHOLD
-    ? Math.min(items.length, Math.ceil((scrollTop + viewportHeight) / PROFILE_ROW_HEIGHT) + PROFILE_WINDOW_OVERSCAN)
-    : items.length
-
   const needsRecovery = listRestricted || Boolean(error) || (!loading && items.length === 0)
   const browserImport = (
     <button type="button" disabled={pageActionsDisabled} onClick={() => void handleLoadInBrowser()} className="v-button-secondary" title={t('douyin.importTitle')}>
@@ -476,17 +436,9 @@ export function DouyinProfilePickerDialog({ profileUrl, settings, onClose, onQue
               </details>}
               {items.length === 0 ? <div className="flex min-h-0 flex-1 flex-col items-center justify-center py-6 text-center">
                 <p className="text-sm font-medium">{t('douyin.noPosts')}</p><p className="mt-1 text-xs text-muted-foreground">{t('douyin.noPostsHint')}</p>
-              </div> : <div ref={listScrollRef} onScroll={handleListScroll} className="min-h-0 flex-1 overflow-y-auto" aria-label={t('douyin.profilePosts')}>
-                {items.length > PROFILE_WINDOW_THRESHOLD ? (
-                  <div style={{ paddingTop: windowedFirst * PROFILE_ROW_HEIGHT, paddingBottom: (items.length - windowedLast) * PROFILE_ROW_HEIGHT }}>
-                    {items.slice(windowedFirst, windowedLast).map(renderProfileRow)}
-                  </div>
-                ) : (
-                  <AnimatedList items={items} getKey={(row) => row.awemeId} animate>
-                    {renderProfileRow}
-                  </AnimatedList>
-                )}
-              </div>}
+              </div> : <PickerList items={items} getKey={(row) => row.awemeId} label={t('douyin.profilePosts')}>
+                {renderProfileRow}
+              </PickerList>}
               {(hasMore || loadAllBusy || browserBusy) && <div className="flex shrink-0 flex-wrap items-center gap-2 pt-3">
                 {hasMore && <><button type="button" disabled={!canLoadMore} onClick={() => void handleLoadMore()} className="v-button-secondary">{paginationBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />}{t(paginationBusy ? 'douyin.loading' : 'douyin.loadMore')}</button>
                   <button type="button" disabled={!canLoadMore} onClick={() => void handleLoadAll()} className="v-button-ghost">{t(loadAllBusy ? 'douyin.loadingAll' : 'douyin.loadAll')}</button></>}
@@ -496,7 +448,10 @@ export function DouyinProfilePickerDialog({ profileUrl, settings, onClose, onQue
           )}
         </div>
 
-        <div className="max-h-[260px] shrink-0 overflow-y-auto border-t border-divider-subtle px-5"><DownloadOptionsEditor value={downloadOptions} onChange={setDownloadOptions} settings={settings} /></div>
+        <details className="v-disclosure max-h-[min(230px,23dvh)] shrink-0 overflow-y-auto border-y border-divider-subtle px-5" open={initiallyExpandedOptions}>
+          <summary>{t('plans.title')}</summary>
+          <DownloadOptionsEditor value={downloadOptions} onChange={setDownloadOptions} settings={settings} />
+        </details>
         <footer className="shrink-0 border-t border-divider-subtle bg-surface px-5 py-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <p className="text-xs text-muted-foreground">{selectedCount === 0 ? t('ui.selectPrompt') : t('ui.keyboardHint')}</p>

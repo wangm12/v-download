@@ -1,6 +1,6 @@
-import React from 'react'
+import React, { lazy, Suspense } from 'react'
 import ReactDOM from 'react-dom/client'
-import App from './App'
+import { ErrorBoundary } from './components/ErrorBoundary'
 import './i18n'
 import './styles/globals.css'
 
@@ -29,8 +29,14 @@ function syncThemeFromStorage(): void {
 
 syncThemeFromStorage()
 
+const WindowView = window.location.hash === '#/compact'
+  ? lazy(() => import('./components/CompactView').then(({ CompactView }) => ({ default: CompactView })))
+  : lazy(() => import('./App'))
+
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
-    <App />
+    <ErrorBoundary>
+      <Suspense fallback={null}><WindowView /></Suspense>
+    </ErrorBoundary>
   </React.StrictMode>
 )

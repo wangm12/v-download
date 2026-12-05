@@ -127,11 +127,13 @@ function jsonToPlaylistRow(
 export async function listPlaylistEntries(
   url: string,
   cookiesPath?: string,
-  ytdlpPath?: string
+  ytdlpPath?: string,
+  options?: { signal?: AbortSignal; deferThumbnails?: boolean }
 ): Promise<PlaylistListResult> {
   if (isManagedChildShutdownRequested()) {
     throw new DOMException('Application is shutting down', 'AbortError')
   }
+  options?.signal?.throwIfAborted()
   const path = getYtdlpPath(ytdlpPath)
   const args: string[] = [
     '--dump-json',
@@ -144,6 +146,7 @@ export async function listPlaylistEntries(
   appendYoutubeYtdlpArgs(url, args, await youtubeProviderOptions(url))
   args.push('--', url)
 
+  options?.signal?.throwIfAborted()
   const result = await new Promise<PlaylistListResult>((resolve, reject) => {
     const proc = spawnManagedProcess(path, args, {
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -162,6 +165,8 @@ export async function listPlaylistEntries(
       stopError = error
       termination = terminateDownloadProcess(proc, true)
     }
+    const cancel = () => stopProcess(new DOMException('Playlist listing cancelled', 'AbortError'))
+    options?.signal?.addEventListener('abort', cancel, { once: true })
     const timeout = setTimeout(() => {
       stopProcess(new Error(`yt-dlp playlist listing timed out after ${Math.round(PLAYLIST_LIST_TIMEOUT_MS / 1000)} seconds`))
     }, PLAYLIST_LIST_TIMEOUT_MS)
@@ -197,6 +202,7 @@ export async function listPlaylistEntries(
     })
 
     proc.on('close', async (code) => {
+      options?.signal?.removeEventListener('abort', cancel)
       clearTimeout(timeout)
       if (stopError) {
         if (termination && !(await termination)) {
@@ -260,7 +266,7 @@ export async function listPlaylistEntries(
     })
   })
 
-  await enrichMissingThumbnails(result.items, url, cookiesPath, ytdlpPath)
+  if (!options?.deferThumbnails) await enrichMissingThumbnails(result.items, url, cookiesPath, ytdlpPath)
   return result
 }
 

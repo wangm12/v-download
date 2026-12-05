@@ -7,10 +7,11 @@ const DP = globalThis.VDownloadDouyinPolicy
 const APP_URL = 'http://127.0.0.1:18765'
 const CAPTURE_BINDINGS_KEY = 'mediaCaptureBindings'
 let captureBindingWrites = Promise.resolve()
+let storedCaptureBindings
 async function captureBindings() {
   await captureBindingWrites
-  const stored = await chrome.storage.local.get([CAPTURE_BINDINGS_KEY])
-  return Object.fromEntries(Object.entries(stored[CAPTURE_BINDINGS_KEY] || {}).filter(([id, c]) => /^\d+$/.test(id) && c && /^[a-f0-9]{48}$/.test(c.requestId) && c.expiresAt > Date.now()).slice(-64))
+  storedCaptureBindings ??= chrome.storage.local.get([CAPTURE_BINDINGS_KEY]).then((stored) => stored[CAPTURE_BINDINGS_KEY] || {})
+  return Object.fromEntries(Object.entries(await storedCaptureBindings).filter(([id, c]) => /^\d+$/.test(id) && c && /^[a-f0-9]{48}$/.test(c.requestId) && c.expiresAt > Date.now()).slice(-64))
 }
 function updateCaptureBinding(tabId, command) {
   const update = captureBindingWrites.then(async () => {
@@ -19,9 +20,13 @@ function updateCaptureBinding(tabId, command) {
     if (command) bindings[tabId] = command
     else delete bindings[tabId]
     await chrome.storage.local.set({ [CAPTURE_BINDINGS_KEY]: bindings })
+    storedCaptureBindings = Promise.resolve(bindings)
   })
   captureBindingWrites = update.catch(() => {})
-  return update
+  return update.then(async () => {
+    const tab = await chrome.tabs.get(tabId).catch(() => null)
+    if (tab) await updateTabUI(tab)
+  })
 }
 const isCapturePopup = (sender) => sender?.url === chrome.runtime.getURL('popup.html')
 async function activeCapturedItem(item) {
@@ -49,8 +54,14 @@ async function requestMediaCapture(message, sender) {
   const result = await response.json()
   if (!response.ok || !result.command) throw new Error(result.error || 'Capture session expired')
   const command = result.command
-  const tab = await chrome.tabs.create({ url: command.pageUrl, active: true })
-  await updateCaptureBinding(tab.id, command)
+  const tab = await chrome.tabs.create({ url: 'about:blank', active: true })
+  try {
+    await updateCaptureBinding(tab.id, command)
+    await chrome.tabs.update(tab.id, { url: command.pageUrl })
+  } catch (error) {
+    await chrome.tabs.remove(tab.id).catch(() => {})
+    throw error
+  }
   return { ok: true }
 }
 async function recapturePopupMedia(message) {
@@ -1895,7 +1906,10 @@ async function loadMediaCache() {
         for (const raw of savedEntries) {
           const entry = persistedMediaEntry(raw)
           if (frameId === 0 && entry?.pageUrl && !topFramePageMatches(tabId, entry.pageUrl, entry.pageUrlIsDocument)) continue
-          if (entry) bucket.set(MP.candidateKey(entry), entry)
+          if (entry) {
+            const key = MP.candidateKey(entry)
+            bucket.set(key, MP.preferredObservation(bucket.get(key), entry))
+          }
         }
         if (bucket.size) frames.set(frameId, bucket)
       }
@@ -2159,7 +2173,7 @@ function ignoreTransientTabActionError(action) {
   }
 }
 
-function updateTabUI(tab) {
+async function updateTabUI(tab) {
   if (!mediaCacheReady) {
     void mediaCacheReadyPromise.then(() => updateTabUI(tab))
     return
@@ -2170,12 +2184,14 @@ function updateTabUI(tab) {
   const isX = tab.url && isXUrl(tab.url)
   const isTikTok = tab.url && isTikTokUrl(tab.url)
 
-  const noPopup = isYT || isDouyin || isX || isTikTok
+  const capture = (await captureBindings())[tab.id]
+  if (knownTabPageUrls.has(tab.id) && knownTabPageUrls.get(tab.id) !== tab.url) return
+  const noPopup = !capture && (isYT || isDouyin || isX || isTikTok)
   ignoreTransientTabActionError(() => chrome.action.setPopup({ tabId: tab.id, popup: noPopup ? '' : 'popup.html' }))
   ignoreTransientTabActionError(() => chrome.action.setIcon({ tabId: tab.id, path: ICON_ACTIVE }))
 
-  if (!isYT) {
-    const count = (isDouyin || isX || isTikTok) ? 0 : getAllTabMedia(tab.id).length
+  if (!isYT || capture) {
+    const count = noPopup ? 0 : getAllTabMedia(tab.id).length
     updateBadge(tab.id, count)
   }
 }
@@ -2270,7 +2286,8 @@ async function acceptResourceObservations(message, sender) {
   if (!Number.isInteger(tabId) || tabId < 0 || !Number.isInteger(frameId) || frameId < 0 ||
     !isSafeHttpUrl(sender.url) || message.documentUrl !== sender.url ||
     !Array.isArray(message.entries) || message.entries.length < 1 || message.entries.length > 32) throw new Error('Invalid resource observation')
-  if (isYouTubeUrl(sender.url) || isDouyinUrl(sender.url) || isXUrl(sender.url)) return 0
+  const binding = (await captureBindings())[tabId]
+  if (!binding && (isYouTubeUrl(sender.url) || isDouyinUrl(sender.url) || isXUrl(sender.url))) return 0
   await mediaCacheReadyPromise
   const frameKey = `${tabId}:${frameId}`
   if (resourceObservationFrames.has(frameKey) || resourceObservationFrames.size >= 64) throw new Error('Resource observation busy')
@@ -2294,7 +2311,7 @@ async function acceptResourceObservations(message, sender) {
         entry.startedAt < cutoff || entry.finishedAt < entry.startedAt || entry.finishedAt > now + 2000 ||
         (entry.size !== undefined && (!Number.isSafeInteger(entry.size) || entry.size <= 0)) ||
         (entry.status !== undefined && (!Number.isInteger(entry.status) || entry.status < 200 || entry.status >= 400))) continue
-      if (isYouTubeUrl(entry.url) || isDouyinUrl(entry.url) || /video\.twimg\.com/.test(entry.url)) continue
+      if (!binding && (isYouTubeUrl(entry.url) || isDouyinUrl(entry.url) || /video\.twimg\.com/.test(entry.url))) continue
       const type = MP.inferTypeFromUrl(entry.url)
       const sourceContext = globalThis.VDownloadSourceContext.readMediaSourceContext({ version: 1, pageUrl,
         documentUrl: sender.url, ...(sender.tab.title ? { pageTitle: sender.tab.title } : {}), tabId, frameId,
@@ -2345,9 +2362,8 @@ chrome.webRequest.onCompleted.addListener(
         if (!requestContext.pageUrl || !currentPageUrl || normalizedPageUrl(requestContext.pageUrl) !== normalizedPageUrl(currentPageUrl)) return
       }
       if (!isSafeHttpUrl(details.url)) return
-      if (isYouTubeUrl(details.url)) return
-      if (isDouyinUrl(details.initiator || '') || isDouyinUrl(details.url)) return
-      if (isXUrl(details.initiator || '') || /video\.twimg\.com/.test(details.url)) return
+      const dedicatedSite = isYouTubeUrl(details.url) || isDouyinUrl(details.initiator || '') || isDouyinUrl(details.url) || isXUrl(details.initiator || '') || /video\.twimg\.com/.test(details.url)
+      if (dedicatedSite && !(await captureBindings())[details.tabId]) return
       if (details.statusCode < 200 || details.statusCode >= 400) return
 
       const mime = getHeader(details.responseHeaders, 'content-type') || ''
@@ -2631,8 +2647,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const activeTab = Array.isArray(tabs) ? tabs[0] : null
       const tabId = Number.isInteger(activeTab?.id) ? activeTab.id : null
       const planFields = await selectedDownloadPlanFields()
-      const requests = items.map((item, i) => {
-        if (!MP.isReliableCandidate(item)) return null
+      await mediaCacheReadyPromise
+      const observed = activeTab?.url === tabUrl ? getAllTabMedia(tabId) : []
+      const requests = items.map((selected, i) => {
+        const item = MP.pickRefreshedSniffedCandidate(selected, observed)
+        if (!item || !MP.isReliableCandidate(item)) return null
         try {
           return { url: item.url, type: item.type, ...planFields,
             ...downloadSourceFields(item, { pageUrl: tabUrl, pageTitle: tabTitle, tabId }),
@@ -2728,28 +2747,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sendResponse({ media: [], source: 'none', frameId })
         return
       }
-      const frameMedia = getFrameMedia(tabId, frameId)
-      const tabMedia = getAllTabMedia(tabId)
-
-      const mergedByKey = new Map()
-      for (const m of frameMedia) {
-        const key = MP.candidateKey(m)
-        mergedByKey.set(key, m)
-      }
-      for (const m of tabMedia) {
-        const key = MP.candidateKey(m)
-        const prev = mergedByKey.get(key)
-        if (!prev || (m.timestamp || 0) > (prev.timestamp || 0)) {
-          mergedByKey.set(key, m)
-        }
-      }
-      const media = MP.mergeCandidates(Array.from(mergedByKey.values()))
-
-      let source = 'frame'
-      if (frameMedia.length > 0 && tabMedia.length > 0) source = 'frame+tab'
-      else if (frameMedia.length === 0 && tabMedia.length > 0) source = 'tab-fallback'
-      else if (frameMedia.length === 0) source = 'none'
-
+      const media = MP.mergeCandidates(getFrameMedia(tabId, frameId))
+      const source = media.length ? 'frame' : 'none'
       sendResponse({
         media,
         source,

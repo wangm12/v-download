@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react'
+import type { ReactNode } from 'react'
 import { cn } from '@/lib/cn'
 
 interface AnimatedListProps<T> {
@@ -21,25 +21,13 @@ export function AnimatedList<T>({
   animate = true,
   className
 }: AnimatedListProps<T>) {
-  const [ready, setReady] = useState(!animate)
-
-  useEffect(() => {
-    if (!animate) {
-      setReady(true)
-      return
-    }
-    setReady(false)
-    const frame = requestAnimationFrame(() => setReady(true))
-    return () => cancelAnimationFrame(frame)
-  }, [animate, items.length])
-
   return (
-    <div className={cn('v-animated-list', className)} data-ready={ready}>
+    <div className={cn('v-animated-list', className)}>
       {items.map((item, index) => (
         <div
           key={getKey(item, index)}
-          className="v-animated-list-item"
-          style={animate && index < 24 ? { animationDelay: `${Math.min(index, 23) * 18}ms` } : undefined}
+          className={animate && index < 12 ? 'v-animated-list-item' : undefined}
+          style={animate && index < 12 ? { animationDelay: `${index * 8}ms` } : undefined}
         >
           {children(item, index)}
         </div>

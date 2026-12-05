@@ -408,6 +408,9 @@ const en = {
     hideInspector: 'Hide download details'
   },
   status: {
+    'live-uncontrolled': 'Recording live', livePause: 'Pause or cancel discards this recording.', liveUncontrolled: 'Use the FFmpeg engine to finish and save a live recording.', finishRecording: 'Finish and save', savingRecording: 'Saving recording…', finishUnavailable: 'This recording can no longer be saved.',
+    live: 'Recording live', indeterminate: 'Downloading', restarted: 'Restarting',
+    storageError: 'Check save location and free space', limit: 'Up to {{quality}}p', bestAvailable: 'Best available', dimensions: 'Output dimensions', convertedFile: 'Open converted copy', convertedFolder: 'Show converted copy in folder', expired: 'Browser capture expired. Start a new capture.',
     complete: 'Complete',
     downloading: 'Downloading',
     resolving: 'Resolving…',
@@ -428,7 +431,7 @@ const en = {
   },
   prefs: {
     heading: 'Preferences',
-    settingsSaveFailed: 'Could not save this setting. Your previous value was restored.',
+    settingsSaveFailed: 'Could not save this setting.',
     language: {
       label: 'Language',
       description: 'Choose the language used by the app, menus, and notifications.'
@@ -535,7 +538,7 @@ const en = {
     defaultFormat: {
       title: 'Default format',
       subtitle: 'Used when the format picker is turned off.',
-      videoQuality: 'Video quality',
+      videoQuality: 'Video resolution limit',
       videoQualityDesc: 'Higher quality uses more storage and bandwidth.',
       audioQuality: 'Audio quality',
       audioQualityDesc: 'Bitrate used for audio-only downloads.'
@@ -591,7 +594,7 @@ const en = {
       subtitle: 'Override the default format for a specific website. Changes save immediately.',
       website: 'Website',
       downloadAs: 'Download as',
-      quality: 'Quality',
+      quality: 'Resolution limit',
       kbps: 'kbps',
       active: 'Active',
       add: 'Add site rule',
@@ -1216,6 +1219,9 @@ const zhCN: DeepString<typeof en> = {
     hideInspector: '隐藏下载详情'
   },
   status: {
+    'live-uncontrolled': '正在录制直播', livePause: '暂停或取消会丢弃本次录制。', liveUncontrolled: '使用 FFmpeg 引擎可结束并保存直播录制。', finishRecording: '结束并保存', savingRecording: '正在保存录制…', finishUnavailable: '此录制已无法保存。',
+    live: '正在录制直播', indeterminate: '下载中', restarted: '正在重新开始',
+    storageError: '检查保存位置与可用空间', limit: '最高 {{quality}}p', bestAvailable: '最佳可用画质', dimensions: '输出尺寸', convertedFile: '打开转换副本', convertedFolder: '定位转换副本', expired: '浏览器捕获已过期，请重新开始捕获。',
     complete: '已完成',
     downloading: '下载中',
     resolving: '解析中…',
@@ -1236,7 +1242,7 @@ const zhCN: DeepString<typeof en> = {
   },
   prefs: {
     heading: '偏好设置',
-    settingsSaveFailed: '无法保存此设置，已恢复到原来的值。',
+    settingsSaveFailed: '无法保存此设置。',
     language: {
       label: '语言',
       description: '选择应用、菜单和通知使用的语言。'
@@ -1343,7 +1349,7 @@ const zhCN: DeepString<typeof en> = {
     defaultFormat: {
       title: '默认格式',
       subtitle: '关闭格式选择器时使用。',
-      videoQuality: '视频质量',
+      videoQuality: '视频分辨率上限',
       videoQualityDesc: '更高质量会占用更多存储和带宽。',
       audioQuality: '音频质量',
       audioQualityDesc: '仅音频下载使用的码率。'
@@ -1399,7 +1405,7 @@ const zhCN: DeepString<typeof en> = {
       subtitle: '为特定网站覆盖默认格式。更改会立即保存。',
       website: '网站',
       downloadAs: '下载为',
-      quality: '质量',
+      quality: '分辨率上限',
       kbps: 'kbps',
       active: '启用',
       add: '添加站点规则',
@@ -2024,6 +2030,9 @@ const zhTW: DeepString<typeof en> = {
     hideInspector: '隱藏下載詳情'
   },
   status: {
+    'live-uncontrolled': '正在錄製直播', livePause: '暫停或取消會捨棄本次錄製。', liveUncontrolled: '使用 FFmpeg 引擎可結束並儲存直播錄製。', finishRecording: '結束並儲存', savingRecording: '正在儲存錄製…', finishUnavailable: '此錄製已無法儲存。',
+    live: '正在錄製直播', indeterminate: '下載中', restarted: '正在重新開始',
+    storageError: '檢查儲存位置與可用空間', limit: '最高 {{quality}}p', bestAvailable: '最佳可用畫質', dimensions: '輸出尺寸', convertedFile: '開啟轉換副本', convertedFolder: '顯示轉換副本的位置', expired: '瀏覽器擷取已過期，請重新開始擷取。',
     complete: '已完成',
     downloading: '下載中',
     resolving: '解析中…',
@@ -2044,7 +2053,7 @@ const zhTW: DeepString<typeof en> = {
   },
   prefs: {
     heading: '偏好設定',
-    settingsSaveFailed: '無法儲存此設定，已還原為原本的值。',
+    settingsSaveFailed: '無法儲存此設定。',
     language: {
       label: '語言',
       description: '選擇應用程式、選單和通知使用的語言。'
@@ -2151,7 +2160,7 @@ const zhTW: DeepString<typeof en> = {
     defaultFormat: {
       title: '預設格式',
       subtitle: '關閉格式選擇器時使用。',
-      videoQuality: '影片品質',
+      videoQuality: '影片解析度上限',
       videoQualityDesc: '更高品質會占用更多儲存空間和頻寬。',
       audioQuality: '音訊品質',
       audioQualityDesc: '僅音訊下載使用的位元率。'
@@ -2207,7 +2216,7 @@ const zhTW: DeepString<typeof en> = {
       subtitle: '為特定網站覆寫預設格式。變更會立即儲存。',
       website: '網站',
       downloadAs: '下載為',
-      quality: '品質',
+      quality: '解析度上限',
       kbps: 'kbps',
       active: '啟用',
       add: '新增網站規則',

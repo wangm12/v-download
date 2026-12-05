@@ -22,7 +22,7 @@ export type ResolverCandidate = MediaCandidate & {
 
 export type ResolverErrorKind = 'auth' | 'access-denied' | 'browser-required' | 'unsupported' | 'drm' | 'temporary-network' | 'unknown'
 
-const NOISE = /(?:analytics|tracking|telemetry|doubleclick|google-analytics|pixel|beacon|segment|hotjar)/i
+const NOISE = /(?:analytics|tracking|telemetry|doubleclick|google-analytics|pixel|beacon|hotjar)/i
 const FRAGMENT = /(?:segment|fragment|init(?:ialization)?)[-_]?\d+\.(?:ts|m4s|aac|mp4)(?:[?#]|$)/i
 const EXT = /\.([a-z0-9]+)(?:[?#]|$)/i
 
@@ -63,9 +63,10 @@ export function filterPersistedHeaders(headers: Record<string, string>): Record<
 
 export function normalizeCandidate(raw: Partial<ResolverCandidate> & { url: string }, defaults: Partial<ResolverCandidate> = {}): ResolverCandidate | null {
   const url = String(raw.url || '').trim()
-  if (!/^https?:\/\//i.test(url) || NOISE.test(url) || FRAGMENT.test(url)) return null
+  if (!/^https?:\/\//i.test(url)) return null
   const mimeType = raw.mimeType || defaults.mimeType
   const protocol = protocolFor(url, mimeType)
+  if (protocol !== 'hls' && protocol !== 'dash' && (NOISE.test(url) || FRAGMENT.test(url))) return null
   const rawType = String(raw.type || '').toLowerCase()
   const container = (raw.container || defaults.container || (rawType !== 'http' && rawType !== 'https' && rawType !== 'hls' && rawType !== 'dash' ? rawType : '') || EXT.exec(url)?.[1] || '').toLowerCase()
   const size = finitePositive(raw.fileSize ?? raw.approximateSize ?? defaults.fileSize)

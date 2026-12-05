@@ -18,8 +18,19 @@ async function probe(path: string, signal?: AbortSignal): Promise<Stream[]> {
   return streams
 }
 /** Run before owned publication, for single and multi-output tasks alike. */
-export async function prepareSelectedOutput(inputPath: string, selection: DownloadSelection | undefined, signal?: AbortSignal, onConverting?: () => void): Promise<string> {
-  if (!selection) return inputPath
+export async function prepareSelectedOutput(inputPath: string, selection: DownloadSelection | undefined, signal?: AbortSignal, onConverting?: () => void, onVideoDimensions?: (dimensions: { width: number; height: number }) => void): Promise<string> {
+  const reportDimensions = (streams: Stream[]) => {
+    const video = streams.find((stream) => stream.codec_type === 'video' && Number(stream.width) > 0 && Number(stream.height) > 0)
+    if (video?.width && video.height) onVideoDimensions?.({ width: video.width, height: video.height })
+  }
+  if (!selection) {
+    if (onVideoDimensions && /\.(?:mp4|mkv|webm|mov|flv|m4v|ts)(?:\.part)?$/i.test(inputPath)) {
+      // Legacy files have no stream-selection contract. Missing optional metadata must not invalidate a download.
+      try { reportDimensions(await probe(inputPath, signal)) }
+      catch (error) { if (signal?.aborted) throw error }
+    }
+    return inputPath
+  }
   if (signal?.aborted) throw new DOMException('Selection validation cancelled', 'AbortError')
   const streams = await probe(inputPath, signal)
   const videos = streams.filter((s) => s.codec_type === 'video')
@@ -41,7 +52,10 @@ export async function prepareSelectedOutput(inputPath: string, selection: Downlo
     const codec = { mp3: 'mp3', m4a: 'aac', opus: 'opus', mp4: '' }[selection.output]
     if (!audios.some((s) => s.codec_name === codec)) throw new Error(`The output does not contain the requested ${selection.output} audio codec`)
   }
-  if (selection.postprocess !== 'h264-mp4') return inputPath
+  if (selection.postprocess !== 'h264-mp4') {
+    reportDimensions(streams)
+    return inputPath
+  }
   const destination = join(dirname(inputPath), '.conversion', `${basename(inputPath.replace(/\.part$/i,''), extname(inputPath.replace(/\.part$/i,'')))}.mp4`)
   await mkdir(dirname(destination), { recursive: true })
   onConverting?.()
@@ -50,5 +64,6 @@ export async function prepareSelectedOutput(inputPath: string, selection: Downlo
   if (!converted.some((s) => s.codec_type === 'video' && s.codec_name === 'h264') ||
     (audios.length > 0 && !converted.some((s) => s.codec_type === 'audio' && s.codec_name === 'aac')) ||
     converted.filter((s) => s.codec_type === 'subtitle').length !== streams.filter((s) => s.codec_type === 'subtitle').length) throw new Error('The compatibility conversion did not preserve the expected media tracks')
+  reportDimensions(converted)
   return destination
 }

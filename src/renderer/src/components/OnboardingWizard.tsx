@@ -17,7 +17,7 @@ export function OnboardingWizard({ settings, onComplete }: OnboardingWizardProps
   const { t } = useTranslation()
   const [step, setStep] = useState(0)
   const [engines, setEngines] = useState<EngineStatus[]>([])
-  const [busy, setBusy] = useState(false)
+  const [busy, setBusy] = useState(true)
   const [note, setNote] = useState('')
   const [extensionReady, setExtensionReady] = useState(false)
   const [destination, setDestination] = useState(settings.downloadDir)
@@ -79,7 +79,6 @@ export function OnboardingWizard({ settings, onComplete }: OnboardingWizardProps
       if (!result.ok) setNote(result.error || t('ui.extensionSetupFailed'))
       else {
         setExtensionReady(true)
-        setNote(t('prefs.chromeCookie.extensionToLoad'))
       }
     } catch (err) {
       setNote(err instanceof Error ? err.message : String(err))
@@ -121,8 +120,8 @@ export function OnboardingWizard({ settings, onComplete }: OnboardingWizardProps
     setBusy(true)
     try {
       await onComplete()
-    } catch {
-      // Keep the button usable if completion fails transiently.
+    } catch (error) {
+      setNote(error instanceof Error ? error.message : String(error))
     } finally {
       setBusy(false)
     }
@@ -145,7 +144,7 @@ export function OnboardingWizard({ settings, onComplete }: OnboardingWizardProps
         </nav>
         <div className="min-h-0 flex-1 overflow-y-auto px-5 py-5">
           <p className="mb-3 text-xs text-muted-foreground">{t('ui.stepOf', { step: step + 1, total: steps.length })}{(step === 1 || step === 3) && ` · ${t('ui.optional')}`}</p>
-          {step === 0 && <section><h2 className="text-lg font-semibold">{t(enginesReady ? 'ui.engineReady' : 'ui.engineMissing')}</h2><p className="mt-2 text-sm text-muted-foreground">{t('ui.engineHint')}</p>
+          {step === 0 && <section><h2 className="text-lg font-semibold">{t(busy && engines.length === 0 ? 'ui.checking' : enginesReady ? 'ui.engineReady' : 'ui.engineMissing')}</h2><p className="mt-2 text-sm text-muted-foreground">{t('ui.engineHint')}</p>
             <details className="v-disclosure mt-4" open={!enginesReady}><summary><ChevronDown className="v-chevron h-3.5 w-3.5" aria-hidden />{t('ui.technicalDetails')}</summary>
               <dl className="space-y-3 py-3">{engines.map((engine) => <div key={engine.name} className="flex items-center justify-between gap-3 text-xs"><dt className="font-medium">{engine.name}</dt><dd className="text-muted-foreground">{engine.version || t('ui.engineNotFound')}</dd><dd className={engine.version ? 'text-success' : 'text-error'}>{t(engine.version ? 'prefs.system.ready' : 'prefs.system.missing')}</dd></div>)}</dl>
               <button type="button" onClick={() => void loadEngines(true)} disabled={busy} className="v-button-secondary">{busy ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : <RefreshCw className="h-4 w-4" aria-hidden />}{t('ui.checkTools')}</button>

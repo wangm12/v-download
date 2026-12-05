@@ -10,7 +10,7 @@ export function CapturedMediaDetails({ download }: { download: Download }) {
   const [capture, setCapture] = useState<MediaCaptureCommand | null>(null)
   const [opening, setOpening] = useState(false)
   const [error, setError] = useState('')
-  const [sourcePage, setSourcePage] = useState(download.sourceContext?.pageUrl || download.url)
+  const [sourcePage, setSourcePage] = useState(download.sourceContext?.pageUrl || download.sourceContext?.documentUrl || download.url)
   const generation = useRef(0)
   const inspectionActiveRef = useRef(false)
   useEffect(() => () => {
@@ -29,7 +29,18 @@ export function CapturedMediaDetails({ download }: { download: Download }) {
       void window.api?.cancelMediaInspection?.(download.id)
     }
   }, [download.id, download.mediaUrl])
+  useEffect(() => {
+    if (!capture) return
+    const timer = window.setTimeout(() => {
+      setCapture(null)
+      setError(t('status.expired'))
+    }, Math.max(0, capture.expiresAt - Date.now()))
+    return () => window.clearTimeout(timer)
+  }, [capture, t])
   const inactive = ['error', 'paused', 'interrupted', 'cancelled'].includes(download.status)
+  useEffect(() => {
+    if (!inactive) { setCapture(null); setError('') }
+  }, [inactive])
   const inspect = async () => {
     const token = ++generation.current
     inspectionActiveRef.current = true

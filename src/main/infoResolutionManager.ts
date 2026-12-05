@@ -24,12 +24,13 @@ const READY_RESULT_TTL_MS = 30 * 60_000
 export const INFO_RESOLVE_TIMEOUT_MS = 90_000
 let scheduler: InfoResolutionScheduler | null = null
 const active = new Map<string, ActiveResolve>()
-const readyResults = new Map<string, { event: InfoResolveEvent; storedAt: number }>()
+const resolveWindows = new Map<string, number>()
+const readyResults = new Map<string, { event: InfoResolveEvent; storedAt: number; ownerId?: number }>()
 const resolverRuns = new Set<Promise<void>>()
 let stoppingResolvers = false
 let stopResolversPromise: Promise<void> | null = null
 
-function storeReadyResult(id: string, event: InfoResolveEvent): void {
+function storeReadyResult(id: string, event: InfoResolveEvent, ownerId?: number): void {
   const now = Date.now()
   for (const [key, entry] of readyResults.entries()) {
     if (now - entry.storedAt > READY_RESULT_TTL_MS) readyResults.delete(key)
@@ -40,7 +41,7 @@ function storeReadyResult(id: string, event: InfoResolveEvent): void {
     if (!oldest) break
     readyResults.delete(oldest)
   }
-  readyResults.set(id, { event, storedAt: now })
+  readyResults.set(id, { event, storedAt: now, ownerId })
 }
 
 function getTask(id: string): downloadManager.DownloadTask | undefined {
@@ -70,8 +71,10 @@ function emitResult(task: downloadManager.DownloadTask, result: VideoInfoResolve
     ...(result.data !== undefined ? { data: result.data } : {}),
     ...(result.error ? { error: result.error } : {})
   }
-  if (result.data !== undefined) storeReadyResult(task.id, event)
-  downloadManager.emitInfoResolveResult(event)
+  const ownerId = resolveWindows.get(task.id)
+  resolveWindows.delete(task.id)
+  if (result.data !== undefined) storeReadyResult(task.id, event, ownerId)
+  downloadManager.infoResolveWindow(ownerId)?.webContents.send('info-resolve-result', event)
 }
 
 function failAndEmit(id: string, message: string): void {
@@ -165,16 +168,18 @@ export function initializeInfoResolutionManager(): void {
   resumePersistedInfoResolves()
 }
 
-export function enqueueInfoResolve(id: string): boolean {
+export function enqueueInfoResolve(id: string, ownerId?: number): boolean {
   if (stoppingResolvers) return false
   if (!scheduler) initializeInfoResolutionManager()
   const task = getTask(id)
   if (!task || !isResolverTask(task) || task.status !== 'resolving') return false
+  if (ownerId !== undefined) resolveWindows.set(id, ownerId)
   return scheduler!.enqueue(id)
 }
 
 export function cancelInfoResolve(id: string): boolean {
   if (!scheduler) initializeInfoResolutionManager()
+  resolveWindows.delete(id)
   const cancelled = scheduler!.cancel(id)
   readyResults.delete(id)
   const persisted = downloadManager.cancelInfoResolveTask(id)
@@ -202,7 +207,7 @@ export function resumePersistedInfoResolves(): void {
   }
 }
 
-export function getPendingInfoResolveResults(): InfoResolveEvent[] {
+export function getPendingInfoResolveResults(windowId: number | undefined): InfoResolveEvent[] {
   const now = Date.now()
   const out: InfoResolveEvent[] = []
   for (const [id, entry] of readyResults.entries()) {
@@ -211,29 +216,29 @@ export function getPendingInfoResolveResults(): InfoResolveEvent[] {
       readyResults.delete(id)
       continue
     }
-    out.push(entry.event)
+    if (downloadManager.infoResolveWindow(entry.ownerId)?.id === windowId) out.push(entry.event)
   }
   return out
 }
 
-export function hasReadyResult(id: string): boolean {
+export function readyInfoResolveResult(id: string): InfoResolveEvent | undefined {
   const entry = readyResults.get(id)
-  if (!entry) return false
+  if (!entry) return undefined
   if (Date.now() - entry.storedAt > READY_RESULT_TTL_MS) {
     readyResults.delete(id)
-    return false
+    return undefined
   }
-  return entry.event.data !== undefined && !entry.event.error
+  return entry.event
 }
 
-export function ensureInfoResolveReady(id: string): boolean {
-  if (hasReadyResult(id)) return true
+export function ensureInfoResolveReady(id: string, ownerId?: number): boolean {
+  if (readyInfoResolveResult(id)) return true
   const task = getTask(id)
   if (!task || !isResolverTask(task)) return false
   if (task.status === 'ready' || task.status === 'error') {
     downloadManager.markInfoResolveResolving(id)
   }
-  return enqueueInfoResolve(id)
+  return enqueueInfoResolve(id, ownerId)
 }
 
 export function markInfoResolveReadyFromRenderer(
@@ -263,6 +268,7 @@ export function stopInfoResolutionManager(): Promise<void> {
   stoppingResolvers = true
   scheduler?.stop()
   for (const resolve of active.values()) resolve.controller.abort()
+  resolveWindows.clear()
   readyResults.clear()
   stopResolversPromise = Promise.allSettled([...resolverRuns]).then(() => undefined)
   return stopResolversPromise

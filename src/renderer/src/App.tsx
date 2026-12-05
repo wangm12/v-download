@@ -11,9 +11,7 @@ import { CollectionPickerDialog } from '@/components/CollectionPickerDialog'
 import { ClearDialog } from '@/components/ClearDialog'
 import { DeleteSelectionDialog } from '@/components/DeleteSelectionDialog'
 import { PreferencesPanel } from '@/components/PreferencesPanel'
-import { CompactView } from '@/components/CompactView'
 import { OnboardingWizard } from '@/components/OnboardingWizard'
-import { ErrorBoundary } from '@/components/ErrorBoundary'
 import { DownloadActionsProvider } from '@/contexts/DownloadActionsContext'
 import { AppSidebar } from '@/components/AppSidebar'
 import { HoverHintWrap } from '@/components/HoverHintWrap'
@@ -58,21 +56,6 @@ import { cn } from '@/lib/cn'
 import type { PrefSection } from '@/preferencesNav'
 import { useTranslation } from 'react-i18next'
 import { EmptyState, StatusBlock } from '@/components/ui'
-
-export default function App() {
-  if (typeof window !== 'undefined' && window.location.hash === '#/compact') {
-    return (
-      <ErrorBoundary>
-        <CompactView />
-      </ErrorBoundary>
-    )
-  }
-  return (
-    <ErrorBoundary>
-      <MainApp />
-    </ErrorBoundary>
-  )
-}
 
 type MainView = 'downloads' | 'preferences'
 
@@ -137,7 +120,7 @@ function persistSessionInterruptedDismiss(ids: string[]): void {
   }
 }
 
-function MainApp() {
+export default function MainApp() {
   const { t } = useTranslation()
   const [mainView, setMainView] = useState<MainView>(readSettingsHash)
   const [mountedMainViews, setMountedMainViews] = useState<Set<MainView>>(() => {
@@ -173,6 +156,7 @@ function MainApp() {
     handleExternalUrl,
     downloadAgain,
     applyBulkNotice,
+    completeCollection,
     clearQueueNotice,
     clearPending,
     clearQueue,
@@ -1167,7 +1151,7 @@ function MainApp() {
             sourceUrl={collectionPickerUrl}
             settings={settings}
             onClose={closeCollectionPicker}
-            onQueued={({ notice, ids }) => applyBulkNotice(notice, ids?.[0])}
+            onQueued={({ notice, ids }) => completeCollection(notice, ids?.[0])}
           />
         ) : null}
 

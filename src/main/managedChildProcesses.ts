@@ -40,7 +40,11 @@ watch_parent() {
     fi
   }
   trap 'cleanup_watchdog_sleep; exit 0' TERM INT HUP
-  while IFS= read -r line; do :; done
+  while IFS= read -r line; do
+    if [ "$line" = 'finish-recording' ]; then
+      kill -INT -- "-$worker_pid" 2>/dev/null || :
+    fi
+  done
   trap 'cleanup_watchdog_sleep; exit 0' TERM INT HUP
   kill -TERM -- "-$worker_pid" 2>/dev/null || :
   /bin/sleep 2 &
@@ -320,6 +324,18 @@ export function spawnManagedProcess(
 
 export function isManagedChildShutdownRequested(): boolean {
   return shutdownRequested
+}
+
+/** Let a recorder finalize its container while retaining the parent-exit watchdog. */
+export function finishManagedRecording(proc: ChildProcess, engine: 'ffmpeg' | 'yt-dlp'): boolean {
+  if (proc.exitCode !== null || proc.signalCode !== null || !proc.stdin?.writable || proc.stdin.destroyed) return false
+  if (process.platform === 'win32') {
+    if (engine !== 'ffmpeg') return false
+    // FFmpeg can close its pipe between this request and the asynchronous write.
+    proc.stdin.once('error', (error) => console.warn('[managed-processes] recording control pipe closed:', error.message))
+  }
+  proc.stdin.write(process.platform === 'win32' ? 'q\n' : 'finish-recording\n')
+  return true
 }
 
 /** Stop all registered metadata, playlist-listing, thumbnail and download helpers. */

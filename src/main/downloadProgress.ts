@@ -37,6 +37,10 @@ export function downloadProgressPayload(task: DownloadTask, extras?: ProgressExt
           errorCode: task.errorCode ?? null,
           thumbnail: task.thumbnail,
           duration: task.duration,
+          fileSize: task.fileSize ?? null,
+          width: task.width,
+          height: task.height,
+          transcodePath: task.metadata.transcodePath,
           channel: task.metadata.channel ?? null,
         }
       : {}),

@@ -32,6 +32,9 @@ export interface Download {
   phase: string | null
   file_path: string | null
   outputDir?: string | null
+  width?: number
+  height?: number
+  transcodePath?: string | null
   file_size: number | null
   thumbnail: string | null
   duration: number | null

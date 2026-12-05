@@ -1,3 +1,4 @@
+import { FinishRecordingButton } from './FinishRecordingButton'
 import { memo, type CSSProperties } from 'react'
 import {
   CircleCheckBig,
@@ -14,6 +15,7 @@ import type { Download } from '@/types'
 import { useDownloadActions } from '@/contexts/DownloadActionsContext'
 import { ActionButton } from './ActionButton'
 import { ActionMenu } from './ui/ActionMenu'
+import { indeterminatePhase } from './statusPresentation'
 import { useTranslation } from 'react-i18next'
 import { ThumbnailImage } from './ThumbnailImage'
 import { formatFileSize } from '@/utils/format'
@@ -100,7 +102,7 @@ export const PlaylistDownloadRow = memo(function PlaylistDownloadRow({
           {d.status === 'complete' && d.file_size
             ? formatFileSize(d.file_size)
             : d.status === 'downloading'
-              ? [d.speed, `${Math.round(d.progress)}%`].filter(Boolean).join(' · ')
+              ? [d.speed, indeterminatePhase(d.phase) ? t(`status.${d.phase}`) : `${Math.round(d.progress)}%`].filter(Boolean).join(' · ')
               : ''}
         </span>
       </button>
@@ -108,9 +110,10 @@ export const PlaylistDownloadRow = memo(function PlaylistDownloadRow({
         className="flex gap-1 flex-shrink-0 [&>span>button]:h-11 [&>span>button]:w-11 [&>span>button]:p-0"
         onClick={(e) => e.stopPropagation()}
       >
+        {d.status === 'downloading' && d.phase === 'live' && <FinishRecordingButton id={d.id} compact />}
         {d.status === 'downloading' && (
           <>
-            <ActionButton icon={Pause} title={t('queue.pause')} size="sm" onClick={() => actions.pause(d.id)} />
+            <ActionButton icon={Pause} title={t(d.phase === 'live' || d.phase === 'live-uncontrolled' ? 'status.livePause' : 'queue.pause')} size="sm" onClick={() => actions.pause(d.id)} />
           </>
         )}
         {d.status === 'paused' && (

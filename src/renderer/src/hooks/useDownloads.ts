@@ -26,6 +26,9 @@ function normalizeTask(t: Record<string, unknown>): Download {
     phase: (t.phase as string) || null,
     file_path: (t.file_path ?? t.filePath) as string | null,
     outputDir: typeof t.outputDir === 'string' ? t.outputDir : null,
+    width: typeof t.width === 'number' ? t.width : undefined,
+    height: typeof t.height === 'number' ? t.height : undefined,
+    transcodePath: (t.metadata as { transcodePath?: string } | undefined)?.transcodePath ?? null,
     file_size: (t.file_size ?? t.fileSize) as number | null,
     thumbnail: (t.thumbnail ?? null) as string | null,
     duration: (t.duration ?? null) as number | null,
@@ -47,9 +50,12 @@ function normalizeTasks(data: unknown[]): Download[] {
 // Matching it avoids rendering intermediate IPC events that cannot be displayed.
 const PROGRESS_FLUSH_MS = 400
 
-export function useDownloads() {
+const compactStatuses = new Set<DownloadStatus>(['queued', 'resolving', 'downloading'])
+
+export function useDownloads(activeOnly = false) {
   const [downloads, setDownloads] = useState<Download[]>([])
   const pendingRef = useRef(new Map<string, Partial<Download>>())
+  const resolvingIds = useRef(new Set<string>())
   const downloadIndexRef = useRef(new Map<string, number>())
   const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const refreshPromiseRef = useRef<Promise<void> | null>(null)
@@ -61,13 +67,14 @@ export function useDownloads() {
 
   const rebuildDownloadIndex = useCallback((items: Download[]) => {
     const index = new Map<string, number>()
-    items.forEach((download, position) => index.set(download.id, position))
+    const resolving = new Set<string>()
+    items.forEach((download, position) => {
+      index.set(download.id, position)
+      if (download.status === 'resolving') resolving.add(download.id)
+    })
+    resolvingIds.current = resolving
     downloadIndexRef.current = index
   }, [])
-
-  useEffect(() => {
-    rebuildDownloadIndex(downloads)
-  }, [downloads, rebuildDownloadIndex])
 
   const flushPending = useCallback(() => {
     flushTimerRef.current = null
@@ -92,6 +99,10 @@ export function useDownloads() {
 
         if (!next) next = prev.slice()
         next[position] = { ...current, ...updates }
+        if (updates.status && updates.status !== current.status) {
+          if (updates.status === 'resolving') resolvingIds.current.add(id)
+          else resolvingIds.current.delete(id)
+        }
       }
       if (!next) return prev
       return next
@@ -126,7 +137,8 @@ export function useDownloads() {
     pendingRef.current.delete(id)
     setDownloads((prev) => {
       const next = prev.filter((d) => d.id !== id)
-      if (next.length !== prev.length) rebuildDownloadIndex(next)
+      if (next.length === prev.length) return prev
+      rebuildDownloadIndex(next)
       return next
     })
   }, [rebuildDownloadIndex])
@@ -140,7 +152,8 @@ export function useDownloads() {
     for (const id of drop) pendingRef.current.delete(id)
     setDownloads((prev) => {
       const next = prev.filter((d) => !drop.has(d.id))
-      if (next.length !== prev.length) rebuildDownloadIndex(next)
+      if (next.length === prev.length) return prev
+      rebuildDownloadIndex(next)
       return next
     })
   }, [rebuildDownloadIndex])
@@ -161,7 +174,7 @@ export function useDownloads() {
     refreshRemovedIdsRef.current.clear()
     const refresh = (async () => {
       try {
-        const res = await window.api.getDownloads()
+        const res = await window.api.getDownloads(activeOnly)
         const data = (res as { data?: unknown[] })?.data ?? res
         if (refreshInvalidatedRef.current) return
         const refreshUpdates = new Map(refreshUpdatesRef.current)
@@ -182,15 +195,14 @@ export function useDownloads() {
             if (position == null) {
               // A task event arrived after the IPC snapshot was requested. Fetch again so
               // an add/terminal event cannot disappear behind an older full-list response.
-              refreshAgainRef.current = true
+              if (!activeOnly || (updates.status && compactStatuses.has(updates.status))) refreshAgainRef.current = true
               continue
             }
             next[position] = { ...next[position], ...updates }
           }
         }
-        const filtered = removedDuringRefresh.size > 0
-          ? next.filter((download) => !removedDuringRefresh.has(download.id))
-          : next
+        const filtered = next.filter((download) => !removedDuringRefresh.has(download.id)
+          && (!activeOnly || compactStatuses.has(download.status)))
         rebuildDownloadIndex(filtered)
         setDownloads(filtered)
       } catch {
@@ -206,7 +218,7 @@ export function useDownloads() {
     })()
     refreshPromiseRef.current = refresh
     return refresh
-  }, [rebuildDownloadIndex])
+  }, [activeOnly, rebuildDownloadIndex])
 
   useEffect(() => {
     if (typeof window === 'undefined' || !window.api) return
@@ -214,7 +226,7 @@ export function useDownloads() {
     void refreshDownloads()
 
     const unsubProgress = window.api.onDownloadProgress((data) => {
-      if (data?.cleared || data?.bulkAdded || data?.bulkRemoved) {
+      if (data?.cleared || data?.bulkAdded || data?.bulkRemoved || data?.bulkUpdated) {
         if (refreshInFlightRef.current) refreshInvalidatedRef.current = true
         if (flushTimerRef.current) {
           clearTimeout(flushTimerRef.current)
@@ -227,6 +239,14 @@ export function useDownloads() {
       const id = data?.id as string | undefined
       if (id) {
         const status = data.status as DownloadStatus | undefined
+        if (activeOnly && status && !compactStatuses.has(status)) {
+          removeDownload(id)
+          return
+        }
+        if (activeOnly && status && !downloadIndexRef.current.has(id)) {
+          void refreshDownloads()
+          return
+        }
         const terminal =
           status === 'complete' ||
           status === 'resolving' ||
@@ -243,13 +263,16 @@ export function useDownloads() {
     const unsubNew = window.api.onNewDownload((data) => {
       if (data && typeof data === 'object') {
         const nextTask = normalizeTask(data)
+        if (activeOnly && !compactStatuses.has(nextTask.status)) return
         if (refreshInFlightRef.current) {
           const current = refreshUpdatesRef.current.get(nextTask.id) ?? {}
           refreshUpdatesRef.current.set(nextTask.id, { ...current, ...nextTask })
         }
         setDownloads((prev) => {
           if (prev.some((download) => download.id === nextTask.id)) return prev
-          return [nextTask, ...prev]
+          const next = [nextTask, ...prev]
+          rebuildDownloadIndex(next)
+          return next
         })
       }
     })
@@ -263,24 +286,38 @@ export function useDownloads() {
       }
       pendingRef.current.clear()
     }
-  }, [queueProgressUpdate, rebuildDownloadIndex, refreshDownloads])
+  }, [activeOnly, queueProgressUpdate, rebuildDownloadIndex, removeDownload, refreshDownloads])
 
-  // IPC events are best-effort while the renderer is being hot-reloaded or
-  // resumed from sleep. Resolver rows are durable in SQLite, so keep a small
-  // reconciliation loop only while one is in a non-download state. This also
-  // guarantees a timed-out background resolver cannot remain visually stuck as
-  // “Resolving…” after its terminal DB update.
-  const hasPendingResolution = downloads.some(
-    (download) => download.status === 'resolving'
-  )
-
+  const hasResolving = resolvingIds.current.size > 0
   useEffect(() => {
-    if (!hasPendingResolution) return
-    const timer = setInterval(() => {
-      void refreshDownloads()
-    }, 2_000)
-    return () => clearInterval(timer)
-  }, [hasPendingResolution, refreshDownloads])
+    if (!hasResolving) return
+    let disposed = false
+    let pending = false
+    const reconcile = async () => {
+      if (pending || !resolvingIds.current.size) return
+      pending = true
+      try {
+        const { data } = await window.api.getFinishedResolutions([...resolvingIds.current])
+        if (disposed || !data.length) return
+        const changed = new Map(normalizeTasks(data).map((download) => [download.id, download]))
+        setDownloads((current) => {
+          const next = current.flatMap((download) => {
+            const update = download.status === 'resolving' ? changed.get(download.id) : undefined
+            if (!update) return [download]
+            return activeOnly && !compactStatuses.has(update.status) ? [] : [update]
+          })
+          rebuildDownloadIndex(next)
+          return next
+        })
+      } catch {
+        // An interrupted IPC is retried on the next reconciliation tick.
+      } finally {
+        pending = false
+      }
+    }
+    const timer = setInterval(() => void reconcile(), 2000)
+    return () => { disposed = true; clearInterval(timer) }
+  }, [activeOnly, hasResolving, rebuildDownloadIndex])
 
   return { downloads, removeDownload, removeDownloads, updateDownload, refreshDownloads }
 }

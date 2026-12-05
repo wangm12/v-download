@@ -223,7 +223,11 @@ export function PreferencesPanel({ section, themePreference, onThemePreference, 
     uiLanguage: 'en'
   })
   const [showRemoteToken, setShowRemoteToken] = useState(false)
-  const [settingsSaveError, setSettingsSaveError] = useState('')
+  const [saveErrors, setSaveErrors] = useState<Partial<Record<PrefSection, string>>>({})
+  const settingsSaveError = saveErrors[section]
+  const setSettingsSaveError = useCallback((message: string) => {
+    setSaveErrors((previous) => ({ ...previous, [section]: message }))
+  }, [section])
   const settingsReadVersionRef = useRef(0)
   const refreshSettingsFromMain = useCallback(async () => {
     if (!window.api) return
@@ -473,7 +477,7 @@ export function PreferencesPanel({ section, themePreference, onThemePreference, 
     }
     setSettingsSaveError(t('prefs.settingsSaveFailed'))
     return false
-  }, [refreshSettingsFromMain, t])
+  }, [refreshSettingsFromMain, setSettingsSaveError, t])
 
   const filenameValue = filenameDraft ?? settings.filenameTemplate ?? '{title} [{id}]'
   const folderValue = folderDraft ?? settings.folderNameTemplate ?? '{author}'
@@ -520,7 +524,7 @@ export function PreferencesPanel({ section, themePreference, onThemePreference, 
       setSettingsSaveError('')
       await refreshSettingsFromMain()
     },
-    [refreshSettingsFromMain, settings.downloadSpeedMode, settings.turboRiskAcknowledged, t]
+    [refreshSettingsFromMain, setSettingsSaveError, settings.downloadSpeedMode, settings.turboRiskAcknowledged, t]
   )
 
   const confirmTurboMode = useCallback(async () => {
@@ -540,7 +544,7 @@ export function PreferencesPanel({ section, themePreference, onThemePreference, 
     } finally {
       if (mountedRef.current) setTurboBusy(false)
     }
-  }, [refreshSettingsFromMain, t, turboBusy])
+  }, [refreshSettingsFromMain, setSettingsSaveError, t, turboBusy])
 
   useEffect(() => {
     if (section !== 'browser' || !window.api?.getChromeExtensionPath) return
@@ -1056,10 +1060,9 @@ export function PreferencesPanel({ section, themePreference, onThemePreference, 
                 label={t('prefs.saveFiles.proxyUrl')}
                 description={t('prefs.saveFiles.proxyUrlDesc')}
               >
-                <input aria-label={t('prefs.saveFiles.proxyUrl')}
-                  type="text"
+                <DraftSettingInput label={t('prefs.saveFiles.proxyUrl')}
                   value={settings.proxyUrl ?? ''}
-                  onChange={(e) => onUpdate('proxyUrl', e.target.value)}
+                  onSave={(value) => onUpdate('proxyUrl', value.trim())}
                   placeholder="http://127.0.0.1:8080"
                   className="w-full max-w-md px-3 py-2 rounded-lg bg-raised border border-border text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-border-focus"
                 />
@@ -1648,15 +1651,10 @@ export function PreferencesPanel({ section, themePreference, onThemePreference, 
                   </select>
                 </FieldBlock>
                 <FieldBlock label={t('prefs.remote.port')}>
-                  <input aria-label={t('prefs.remote.port')}
-                    type="number"
-                    min={1024}
-                    max={65535}
-                    value={settings.remoteApiPort ?? 18766}
-                    onChange={(event) => {
-                      const port = Number(event.target.value)
-                      if (Number.isFinite(port)) void onUpdate('remoteApiPort', port)
-                    }}
+                  <DraftSettingInput label={t('prefs.remote.port')}
+                    type="number" min={1024} max={65535}
+                    value={String(settings.remoteApiPort ?? 18766)}
+                    onSave={(value) => onUpdate('remoteApiPort', Number(value))}
                     className={cn(controlClass, 'w-full')}
                   />
                 </FieldBlock>
@@ -1791,12 +1789,36 @@ function TurboWarningDialog({
   )
 }
 
+function DraftSettingInput({ label, value, onSave, ...props }: {
+  label: string
+  value: string
+  onSave: (value: string) => Promise<boolean> | void
+  type?: 'text' | 'number'
+  min?: number
+  max?: number
+  className?: string
+  placeholder?: string
+}) {
+  const [draft, setDraft] = useState<string | null>(null)
+  const version = useRef(0)
+  const commit = async () => {
+    if (draft === null) return
+    const currentVersion = ++version.current
+    const saved = draft === value || await onSave(draft) !== false
+    if (saved && currentVersion === version.current) setDraft(null)
+  }
+  return <input {...props} aria-label={label} value={draft ?? value}
+    onChange={(event) => { version.current++; setDraft(event.target.value) }}
+    onKeyDown={(event) => { if (event.key === 'Enter') event.currentTarget.blur() }}
+    onBlur={() => void commit()} />
+}
+
 function SiteRulesEditor({ settings, onUpdate }: { settings: SettingsData; onUpdate: (key: string, value: unknown) => Promise<boolean> }) {
   const { t } = useTranslation()
   const persisted = settings.siteRules ?? []
   const [drafts, setDrafts] = useState<SiteRule[]>([])
-  const rows = [...persisted, ...drafts]
-  const persist = (next: SiteRule[]) => void onUpdate('siteRules', next.filter((rule) => canPersistSiteRule(rule.domain)))
+  const rows = [...persisted.filter((rule) => !drafts.some((draft) => draft.id === rule.id)), ...drafts]
+  const persist = (next: SiteRule[]) => onUpdate('siteRules', next.filter((rule) => canPersistSiteRule(rule.domain)))
 
   const add = () => {
     setDrafts((current) => [
@@ -1805,19 +1827,17 @@ function SiteRulesEditor({ settings, onUpdate }: { settings: SettingsData; onUpd
     ])
   }
 
-  const updateRow = (id: string, patch: Partial<SiteRule>) => {
+  const updateRow = async (id: string, patch: Partial<SiteRule>): Promise<boolean> => {
     const draft = drafts.find((rule) => rule.id === id)
     if (draft) {
       const nextDraft = { ...draft, ...patch }
-      if (canPersistSiteRule(nextDraft.domain)) {
-        setDrafts((current) => current.filter((rule) => rule.id !== id))
-        persist([...persisted, nextDraft])
-        return
-      }
       setDrafts((current) => current.map((rule) => (rule.id === id ? nextDraft : rule)))
-      return
+      if (!canPersistSiteRule(nextDraft.domain)) return true
+      const saved = await persist([...persisted.filter((rule) => rule.id !== id), nextDraft])
+      if (saved) setDrafts((current) => current.filter((rule) => rule !== nextDraft))
+      return saved
     }
-    persist(persisted.map((rule) => (rule.id === id ? { ...rule, ...patch } : rule)))
+    return persist(persisted.map((rule) => (rule.id === id ? { ...rule, ...patch } : rule)))
   }
 
   const removeRow = (id: string) => {
@@ -1836,10 +1856,10 @@ function SiteRulesEditor({ settings, onUpdate }: { settings: SettingsData; onUpd
             <div key={rule.id} className="rounded-lg bg-raised/45 p-3 ring-1 ring-inset ring-divider-subtle">
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,1fr)_auto_auto_auto] sm:items-end">
                 <FieldBlock label={t('prefs.siteRules.website')}>
-                  <input
-                    aria-label={`${t('ui.ruleDomain')} ${index + 1}`}
+                  <DraftSettingInput
+                    label={`${t('ui.ruleDomain')} ${index + 1}`}
                     value={rule.domain}
-                    onChange={(e) => updateRow(rule.id, { domain: e.target.value })}
+                    onSave={(value) => value.trim() ? updateRow(rule.id, { domain: value.trim() }) : undefined}
                     placeholder="youtube.com"
                     className={cn(controlClass, 'w-full')}
                   />
@@ -1857,15 +1877,10 @@ function SiteRulesEditor({ settings, onUpdate }: { settings: SettingsData; onUpd
                   </select>
                 </FieldBlock>
                 <FieldBlock label={rule.format === 'audio' ? t('prefs.siteRules.kbps') : t('prefs.siteRules.quality')}>
-                  <input
-                    aria-label={`${t('ui.ruleQuality')} ${index + 1}`}
-                    inputMode="numeric"
+                  <DraftSettingInput
+                    label={`${t('ui.ruleQuality')} ${index + 1}`}
                     value={rule.quality}
-                    onChange={(e) => updateRow(rule.id, { quality: e.target.value.replace(/[^0-9]/g, '') })}
-                    onBlur={() => {
-                      const n = Number(rule.quality)
-                      if (!Number.isFinite(n) || n <= 0) updateRow(rule.id, { quality: rule.format === 'audio' ? '320' : '1080' })
-                    }}
+                    onSave={(quality) => updateRow(rule.id, { quality: quality.trim() || (rule.format === 'audio' ? '320' : '1080') })}
                     className={cn(controlClass, 'w-full sm:w-24')}
                   />
                 </FieldBlock>
